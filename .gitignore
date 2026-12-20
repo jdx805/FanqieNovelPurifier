@@ -1,0 +1,20 @@
+# build outputs / local secrets
+build/
+*.apk
+*.idsig
+*.keystore
+
+# internal working notes
+BUILD_STATUS.md
+
+# obsolete files (old Xposed API and disabled early drafts)
+app/libs/api-82.jar
+app/libs/*.aar
+*.disabled
+app/src/main/assets/
+
+# unused Gradle leftovers (build is done by build-apk.ps1)
+build.gradle
+settings.gradle
+gradle.properties
+app/build.gradle
