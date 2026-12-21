@@ -6,10 +6,10 @@ shutil.copyfile(unsigned, final)
 
 module_prop = """id=io.github.jdx805.fanqiepurifier
 name=番茄小说净化
-version=1.0.0
-versionCode=1
+version=1.0.1
+versionCode=2
 author=jdx805
-description=番茄小说去推荐、短剧净化
+description=番茄小说去推荐、短剧、广告与福利入口净化
 minApiVersion=102
 targetApiVersion=102
 staticScope=true

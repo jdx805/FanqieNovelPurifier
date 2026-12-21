@@ -15,6 +15,10 @@ public final class FanqieNoChapterActions extends XposedModule {
 
     private static final String[] CHAPTER_ACTIONS = {"开启评论", "送礼物"};
     private static final String BANNER_KEYWORD = "无广告畅读";
+    // 阅读页底部「看视频免30分钟广告 >」
+    private static final String READER_AD_KEYWORD = "看视频免30分钟广告";
+    // 书架右侧悬浮「福利」球（整颗 GONE）
+    private static final String WELFARE_KEYWORD = "福利";
     // 顶部 SlidingTabLayout 中要隐藏的 tab（精确文字匹配，且必须在 SlidingTabLayout 内）
     private static final String[] HIDE_TOP_TABS = {"圈子", "收藏"};
     private static final String TOP_TAB_REASON = "top tab";
@@ -25,6 +29,8 @@ public final class FanqieNoChapterActions extends XposedModule {
     private static final String MAIN_ACTIVITY = "com.dragon.read.pages.main.MainFragmentActivity";
     // 章节末评论/打赏互动栏：开启评论、送礼物、打赏、惊喜都在此容器内
     private static final String COMMENT_BAR = "com.dragon.read.social.comment.reader.a";
+    // 书架右侧「福利」悬浮球：UG SDK 的 Compose 挂件层（全屏 overlay），无 TextView 文字可钩
+    private static final String PENDANT_HOST_PREFIX = "com.bytedance.ug.sdk.kmp.novel.pendant.";
 
     private volatile boolean shelfJumped = false;
 
@@ -35,6 +41,7 @@ public final class FanqieNoChapterActions extends XposedModule {
         ClassLoader loader = param.getClassLoader();
         hookTextViewSetText();
         hookViewGroupAddView();
+        hookVisibility();
         hookActivityResume();
         hookMainResume(loader);
         log("hooks installed");
@@ -58,6 +65,16 @@ public final class FanqieNoChapterActions extends XposedModule {
                             final View v = (View) chain.getThisObject();
                             v.post(new Runnable() {
                                 @Override public void run() { hideBannerCard(v); }
+                            });
+                        } else if (isReaderAdText(text)) {
+                            final View v = (View) chain.getThisObject();
+                            v.post(new Runnable() {
+                                @Override public void run() { hideReaderAdEntry(v, true); }
+                            });
+                        } else if (isWelfareText(text)) {
+                            final View v = (View) chain.getThisObject();
+                            v.post(new Runnable() {
+                                @Override public void run() { hideWelfareBall(v, true); }
                             });
                         } else if (matchesChapterAction(text)) {
                             hideView((View) chain.getThisObject(), text);
@@ -84,9 +101,15 @@ public final class FanqieNoChapterActions extends XposedModule {
                 if (arg instanceof View) {
                     View view = (View) arg;
                     String cls = view.getClass().getName();
-                    if (COMMENT_BAR.equals(cls)) {
+                    if (isPendantHost(cls)) {
+                        target = view;
+                        reason = "welfare pendant";
+                    } else if (COMMENT_BAR.equals(cls)) {
                         target = view;
                         reason = "comment bar";
+                    } else if (isReaderAdContainer(cls)) {
+                        target = view;
+                        reason = "reader ad overlay";
                     } else if (isFeedTarget(cls)) {
                         target = view;
                         reason = cls;
@@ -106,6 +129,11 @@ public final class FanqieNoChapterActions extends XposedModule {
                     if (TOP_TAB_REASON.equals(reason)) hideTopTab(target);
                     else if (BANNER_KEYWORD.equals(reason)) hideBannerCard(target);
                     else hideView(target, reason);
+                } else if (arg instanceof View && containsNewTarget((View) arg)) {
+                    final View added = (View) arg;
+                    added.post(new Runnable() {
+                        @Override public void run() { sweepNewTargets(added); }
+                    });
                 }
                 return result;
             }
@@ -120,10 +148,58 @@ public final class FanqieNoChapterActions extends XposedModule {
         }
     }
 
+    private static boolean isReaderAdContainer(String cls) {
+        return cls != null && cls.startsWith("com.dragon.read.reader.ad.");
+    }
+
+    private static boolean isPendantHost(String cls) {
+        return cls != null && cls.startsWith(PENDANT_HOST_PREFIX);
+    }
+
     private static boolean isFeedTarget(String cls) {
         return cls != null && (cls.contains("BSFeedTitleHeaderView")
                 || cls.contains("BsRecommendBgView")
                 || cls.contains("StaggeredFeedLayout"));
+    }
+
+    /**
+     * 翻页时应用会把已隐藏的广告位重新 setVisibility(VISIBLE)，这里在设回可见后立即再隐藏。
+     */
+    private void hookVisibility() {
+        try {
+            final java.lang.reflect.Method m = View.class.getMethod("setVisibility", int.class);
+            hook(m).intercept(new XposedInterface.Hooker() {
+                @Override
+                public Object intercept(XposedInterface.Chain chain) throws Throwable {
+                    int vis = View.GONE;
+                    try {
+                        Object a = chain.getArg(0);
+                        if (a instanceof Integer) vis = (Integer) a;
+                    } catch (Throwable ignored) {
+                    }
+                    Object result = chain.proceed();
+                    if (vis == View.VISIBLE) {
+                        final View v = (View) chain.getThisObject();
+                        if (isPendantHost(v.getClass().getName())) {
+                            hideView(v, "welfare pendant");
+                        } else if (isReaderAdContainer(v.getClass().getName())) {
+                            hideView(v, "reader ad overlay");
+                        } else if (v instanceof TextView) {
+                            String t = textOf(v);
+                            if (isReaderAdText(t)) hideReaderAdEntry(v, true);
+                            else if (isWelfareText(t)) hideWelfareBall(v, true);
+                        } else if (v instanceof ViewGroup && containsNewTarget(v)) {
+                            v.post(new Runnable() {
+                                @Override public void run() { sweepNewTargets(v); }
+                            });
+                        }
+                    }
+                    return result;
+                }
+            });
+        } catch (Throwable t) {
+            log("setVisibility hook failed: " + t);
+        }
     }
 
     private void hookActivityResume() {
@@ -175,8 +251,14 @@ public final class FanqieNoChapterActions extends XposedModule {
 
     private void sweep(View view) {
         String cls = view.getClass().getName();
-        if (COMMENT_BAR.equals(cls)) {
+        if (isPendantHost(cls)) {
+            hideView(view, "welfare pendant");
+            return;
+        } else if (COMMENT_BAR.equals(cls)) {
             hideView(view, "comment bar");
+            return;
+        } else if (isReaderAdContainer(cls)) {
+            hideView(view, "reader ad overlay");
             return;
         } else if (BOTTOM_TAB.equals(cls)) {
             hideShortSeriesTab((ViewGroup) view);
@@ -187,6 +269,10 @@ public final class FanqieNoChapterActions extends XposedModule {
             hideTopTab(view);
         } else if (view instanceof TextView && textOf(view).contains(BANNER_KEYWORD)) {
             hideBannerCard(view);
+        } else if (view instanceof TextView && isReaderAdText(textOf(view))) {
+            hideReaderAdEntry(view, true);
+        } else if (view instanceof TextView && isWelfareText(textOf(view))) {
+            hideWelfareBall(view, true);
         } else if (view instanceof TextView && matchesChapterAction(textOf(view))) {
             hideView(view, textOf(view));
         }
@@ -336,6 +422,145 @@ public final class FanqieNoChapterActions extends XposedModule {
         } catch (Throwable t) {
             log("hideTopTab failed: " + t);
         }
+    }
+
+    private static boolean isReaderAdText(String text) {
+        if (text == null) return false;
+        return text.contains(READER_AD_KEYWORD)
+                || (text.contains("看视频免") && text.contains("广告"));
+    }
+
+    private static boolean isWelfareText(String text) {
+        return text != null && WELFARE_KEYWORD.equals(text.trim());
+    }
+
+    private static boolean containsNewTarget(View view) {
+        if (view instanceof TextView) {
+            String t = textOf(view);
+            if (isReaderAdText(t) || isWelfareText(t)) return true;
+        }
+        if (view instanceof ViewGroup) {
+            ViewGroup g = (ViewGroup) view;
+            for (int i = 0; i < g.getChildCount(); i++) {
+                if (containsNewTarget(g.getChildAt(i))) return true;
+            }
+        }
+        return false;
+    }
+
+    private void sweepNewTargets(View view) {
+        if (view instanceof TextView) {
+            String t = textOf(view);
+            if (isReaderAdText(t)) {
+                hideReaderAdEntry(view, true);
+                return;
+            }
+            if (isWelfareText(t)) {
+                hideWelfareBall(view, true);
+                return;
+            }
+        }
+        if (view instanceof ViewGroup) {
+            ViewGroup g = (ViewGroup) view;
+            for (int i = 0; i < g.getChildCount(); i++) {
+                try { sweepNewTargets(g.getChildAt(i)); } catch (Throwable ignored) {}
+            }
+        }
+    }
+
+    /**
+     * 阅读页底部「看视频免30分钟广告」：从文字控件上溯到最近的胶囊/按钮容器（限高，避免误伤正文），整体 GONE。
+     */
+    private void hideReaderAdEntry(final View view, boolean allowRetry) {
+        try {
+            int screenH = view.getResources().getDisplayMetrics().heightPixels;
+            boolean measured = view.getHeight() > 0;
+            View cur = view;
+            View target = view;
+            for (int i = 0; i < 8; i++) {
+                Object parent = cur.getParent();
+                if (!(parent instanceof View)) break;
+                View pv = (View) parent;
+                int h = pv.getHeight();
+                if (h <= 0) { measured = false; break; }
+                if (h > screenH * 0.30) break; // 不侵入正文大容器
+                target = pv;
+                if (pv.isClickable()) break;
+                cur = pv;
+            }
+            if (!measured && allowRetry) {
+                view.postDelayed(new Runnable() {
+                    @Override public void run() { hideReaderAdEntry(view, false); }
+                }, 250);
+                return;
+            }
+            hideView(target, "reader ad-free entry");
+        } catch (Throwable t) {
+            log("hideReaderAdEntry failed: " + t);
+        }
+    }
+
+    /**
+     * 书架右侧悬浮「福利」球：从文字控件上溯到悬浮球根容器（小尺寸），并确认贴靠右侧后整体 GONE；
+     * 同名的普通页面文字不贴右缘，不会被误伤。
+     */
+    private void hideWelfareBall(final View view, boolean allowRetry) {
+        try {
+            int sw = view.getResources().getDisplayMetrics().widthPixels;
+            int sh = view.getResources().getDisplayMetrics().heightPixels;
+            log("welfare match cls=" + view.getClass().getName() + " id=" + idName(view)
+                    + " " + view.getWidth() + "x" + view.getHeight());
+            View cur = view;
+            View best = null;
+            for (int i = 0; i < 14; i++) {
+                Object parent = cur.getParent();
+                if (!(parent instanceof View)) {
+                    log("welfare ancestor[" + i + "] end");
+                    break;
+                }
+                View pv = (View) parent;
+                int w = pv.getWidth();
+                int h = pv.getHeight();
+                log("welfare ancestor[" + i + "] " + pv.getClass().getName() + " id=" + idName(pv)
+                        + " " + w + "x" + h + " click=" + pv.isClickable() + " vis=" + pv.getVisibility());
+                if (w <= 0 || h <= 0) break;
+                if (w <= sw * 0.40f && h <= sh * 0.45f) {
+                    best = pv;
+                    cur = pv;
+                } else {
+                    break;
+                }
+            }
+            if (best == null) {
+                if (allowRetry && view.getWidth() <= 0) {
+                    view.postDelayed(new Runnable() {
+                        @Override public void run() { hideWelfareBall(view, false); }
+                    }, 250);
+                    return;
+                }
+                log("welfare skipped: small container not found");
+                return;
+            }
+            int[] loc = new int[2];
+            best.getLocationOnScreen(loc);
+            int right = loc[0] + best.getWidth();
+            if (right >= sw * 0.70f) {
+                hideView(best, "welfare floating button");
+            } else {
+                log("welfare skipped: not right-aligned right=" + right + " sw=" + sw);
+            }
+        } catch (Throwable t) {
+            log("hideWelfareBall failed: " + t);
+        }
+    }
+
+    private static String idName(View v) {
+        try {
+            int id = v.getId();
+            if (id != View.NO_ID) return v.getResources().getResourceName(id);
+        } catch (Throwable ignored) {
+        }
+        return "";
     }
 
     private void hideView(View view, String reason) {
