@@ -31,8 +31,11 @@ public final class FanqieNoChapterActions extends XposedModule {
     private static final String COMMENT_BAR = "com.dragon.read.social.comment.reader.a";
     // 书架右侧「福利」悬浮球：UG SDK 的 Compose 挂件层（全屏 overlay），无 TextView 文字可钩
     private static final String PENDANT_HOST_PREFIX = "com.bytedance.ug.sdk.kmp.novel.pendant.";
+    // 阅读页右上角活动胶囊（「去赚更多」「邀请好友免广告30天」等）
+    private static final String READER_TOP_PROMO_ID_SUFFIX = ":id/h1a";
 
     private volatile boolean shelfJumped = false;
+    private static volatile String currentActivity = "";
 
     @Override
     public void onPackageReady(XposedModuleInterface.PackageReadyParam param) {
@@ -56,7 +59,12 @@ public final class FanqieNoChapterActions extends XposedModule {
                     Object arg = chain.getArg(0);
                     if (arg instanceof CharSequence) {
                         String text = arg.toString();
-                        if (isTopTabText(text)) {
+                        if (isAdCloseHint(text)) {
+                            // 章节末全屏广告页的返回提示「< 点击关闭广告并退出小说」：清空文案
+                            Object[] args = chain.getArgs().toArray();
+                            args[0] = "";
+                            return chain.proceed(args);
+                        } else if (isTopTabText(text)) {
                             final View v = (View) chain.getThisObject();
                             v.post(new Runnable() {
                                 @Override public void run() { hideTopTab(v); }
@@ -67,10 +75,7 @@ public final class FanqieNoChapterActions extends XposedModule {
                                 @Override public void run() { hideBannerCard(v); }
                             });
                         } else if (isReaderAdText(text)) {
-                            final View v = (View) chain.getThisObject();
-                            v.post(new Runnable() {
-                                @Override public void run() { hideReaderAdEntry(v, true); }
-                            });
+                            hideReaderAdEntry((View) chain.getThisObject(), true);
                         } else if (isWelfareText(text)) {
                             final View v = (View) chain.getThisObject();
                             v.post(new Runnable() {
@@ -101,7 +106,10 @@ public final class FanqieNoChapterActions extends XposedModule {
                 if (arg instanceof View) {
                     View view = (View) arg;
                     String cls = view.getClass().getName();
-                    if (isPendantHost(cls)) {
+                    if (isReaderTopPromo(view)) {
+                        target = view;
+                        reason = "reader top promo";
+                    } else if (isPendantHost(cls)) {
                         target = view;
                         reason = "welfare pendant";
                     } else if (COMMENT_BAR.equals(cls)) {
@@ -180,8 +188,12 @@ public final class FanqieNoChapterActions extends XposedModule {
                     Object result = chain.proceed();
                     if (vis == View.VISIBLE) {
                         final View v = (View) chain.getThisObject();
-                        if (isPendantHost(v.getClass().getName())) {
+                        if (isReaderTopPromo(v)) {
+                            hideView(v, "reader top promo");
+                        } else if (isPendantHost(v.getClass().getName())) {
                             hideView(v, "welfare pendant");
+                        } else if (isReaderAdBar(v) && containsNewTarget(v)) {
+                            hideView(v, "reader ad entry");
                         } else if (isReaderAdContainer(v.getClass().getName())) {
                             hideView(v, "reader ad overlay");
                         } else if (v instanceof TextView) {
@@ -211,7 +223,9 @@ public final class FanqieNoChapterActions extends XposedModule {
                 public Object intercept(XposedInterface.Chain chain) throws Throwable {
                     Object result = chain.proceed();
                     try {
-                        sweep(((Activity) chain.getThisObject()).getWindow().getDecorView());
+                        Activity act = (Activity) chain.getThisObject();
+                        currentActivity = act.getClass().getName();
+                        sweep(act.getWindow().getDecorView());
                     } catch (Throwable ignored) {
                     }
                     return result;
@@ -251,7 +265,10 @@ public final class FanqieNoChapterActions extends XposedModule {
 
     private void sweep(View view) {
         String cls = view.getClass().getName();
-        if (isPendantHost(cls)) {
+        if (isReaderTopPromo(view)) {
+            hideView(view, "reader top promo");
+            return;
+        } else if (isPendantHost(cls)) {
             hideView(view, "welfare pendant");
             return;
         } else if (COMMENT_BAR.equals(cls)) {
@@ -271,6 +288,8 @@ public final class FanqieNoChapterActions extends XposedModule {
             hideBannerCard(view);
         } else if (view instanceof TextView && isReaderAdText(textOf(view))) {
             hideReaderAdEntry(view, true);
+        } else if (view instanceof TextView && isAdCloseHint(textOf(view))) {
+            ((TextView) view).setText("");
         } else if (view instanceof TextView && isWelfareText(textOf(view))) {
             hideWelfareBall(view, true);
         } else if (view instanceof TextView && matchesChapterAction(textOf(view))) {
@@ -426,8 +445,43 @@ public final class FanqieNoChapterActions extends XposedModule {
 
     private static boolean isReaderAdText(String text) {
         if (text == null) return false;
-        return text.contains(READER_AD_KEYWORD)
-                || (text.contains("看视频免") && text.contains("广告"));
+        String t = text.trim();
+        if (t.length() == 0) return false;
+        // 旧版入口文案「看视频免30分钟广告」：不限当前页面，直接识别
+        if (t.contains(READER_AD_KEYWORD) || (t.contains("看视频免") && t.contains("广告"))) return true;
+        if (!isReaderActive()) return false;
+        // 阅读页各类「看视频换权益」入口：不同账号/版本会显示免广告、领金币、得金币等不同文案
+        if (t.contains("看视频") && (t.contains("广告") || t.contains("免") || t.contains("金币")
+                || t.contains("领") || t.contains("赚") || t.contains("得") || t.contains("福利"))) {
+            return true;
+        }
+        if (t.contains("免") && t.contains("广告") && t.contains("分钟")) return true;
+        if (t.contains("领金币") || t.contains("得金币")) return true;
+        return false;
+    }
+
+    private static boolean isReaderActive() {
+        String name = currentActivity;
+        return name != null && name.contains("ReaderActivity");
+    }
+
+    /** 章节末全屏广告页左上角的返回提示：「< 点击关闭广告并退出小说」 */
+    private static boolean isAdCloseHint(String text) {
+        return text != null && text.contains("关闭广告") && text.contains("退出小说");
+    }
+
+    /** 阅读页右上角活动胶囊（「去赚更多」「邀请好友免广告30天」等）：LinearLayout id h1a，内部为 Compose 绘制 */
+    private static boolean isReaderTopPromo(View v) {
+        if (!(v instanceof ViewGroup)) return false;
+        if (!"android.widget.LinearLayout".equals(v.getClass().getName())) return false;
+        return idName(v).endsWith(READER_TOP_PROMO_ID_SUFFIX);
+    }
+
+    /** 阅读页底部广告条外壳：com.dragon.read.widget.w0（id f9g） */
+    private static boolean isReaderAdBar(View v) {
+        if (!(v instanceof ViewGroup)) return false;
+        String cn = v.getClass().getName();
+        return "com.dragon.read.widget.w0".equals(cn) || idName(v).endsWith(":id/f9g");
     }
 
     private static boolean isWelfareText(String text) {
@@ -469,32 +523,54 @@ public final class FanqieNoChapterActions extends XposedModule {
     }
 
     /**
-     * 阅读页底部「看视频免30分钟广告」：从文字控件上溯到最近的胶囊/按钮容器（限高，避免误伤正文），整体 GONE。
+     * 阅读页底部「看视频换权益」入口条（看视频免广告 / 看视频领金币 …）：
+     * 从文字控件上溯，取最高的横向铺满条状容器（如 com.dragon.read.widget.w0 整条）整体 GONE；
+     * 若找不到通栏容器，则退回最近的胶囊按钮。高度超过屏高 25% 即止，避免误伤正文。
      */
     private void hideReaderAdEntry(final View view, boolean allowRetry) {
         try {
-            int screenH = view.getResources().getDisplayMetrics().heightPixels;
+            int sw = view.getResources().getDisplayMetrics().widthPixels;
+            int sh = view.getResources().getDisplayMetrics().heightPixels;
             boolean measured = view.getHeight() > 0;
             View cur = view;
-            View target = view;
-            for (int i = 0; i < 8; i++) {
+            View shell = null;   // 底部广告条外壳 com.dragon.read.widget.w0（id f9g）
+            View bar = null;     // 其他横向铺满的条状容器
+            View clickable = null;
+            for (int i = 0; i < 12; i++) {
                 Object parent = cur.getParent();
                 if (!(parent instanceof View)) break;
                 View pv = (View) parent;
+                String cn = pv.getClass().getName();
+                if (shell == null && ("com.dragon.read.widget.w0".equals(cn)
+                        || idName(pv).endsWith(":id/f9g"))) {
+                    shell = pv;
+                }
+                int w = pv.getWidth();
                 int h = pv.getHeight();
-                if (h <= 0) { measured = false; break; }
-                if (h > screenH * 0.30) break; // 不侵入正文大容器
-                target = pv;
-                if (pv.isClickable()) break;
+                if (w <= 0 || h <= 0) {
+                    measured = false;
+                } else {
+                    if (h > sh * 0.25f) break; // 不侵入正文/整页
+                    if (w >= sw * 0.80f) bar = pv;
+                    else if (clickable == null && pv.isClickable() && h <= sh * 0.15f) clickable = pv;
+                }
+                if (clickable == null && pv.isClickable() && w <= 0) clickable = pv;
                 cur = pv;
             }
-            if (!measured && allowRetry) {
-                view.postDelayed(new Runnable() {
-                    @Override public void run() { hideReaderAdEntry(view, false); }
-                }, 250);
+            View target = shell != null ? shell : (bar != null ? bar : clickable);
+            if (target != null) {
+                // 未测量时也按类名/可点击祖先立即隐藏，避免广告条闪现半秒
+                hideView(target, "reader ad entry");
                 return;
             }
-            hideView(target, "reader ad-free entry");
+            if (!measured && allowRetry) {
+                hideView(view, "reader ad entry (text)");
+                view.postDelayed(new Runnable() {
+                    @Override public void run() { hideReaderAdEntry(view, false); }
+                }, 120);
+                return;
+            }
+            hideView(view, "reader ad entry");
         } catch (Throwable t) {
             log("hideReaderAdEntry failed: " + t);
         }
