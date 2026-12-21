@@ -5,6 +5,9 @@ import android.view.View;
 import android.view.ViewGroup;
 import android.widget.TextView;
 
+import java.lang.reflect.Method;
+import java.lang.reflect.Modifier;
+
 import io.github.libxposed.api.XposedInterface;
 import io.github.libxposed.api.XposedModule;
 import io.github.libxposed.api.XposedModuleInterface;
@@ -42,12 +45,114 @@ public final class FanqieNoChapterActions extends XposedModule {
         if (!HOST.equals(param.getPackageName())) return;
         log("module loaded api=" + getApiVersion());
         ClassLoader loader = param.getClassLoader();
+        hookAdGates(loader);
+        hookBottomTabFilter(loader);
         hookTextViewSetText();
         hookViewGroupAddView();
         hookVisibility();
         hookActivityResume();
         hookMainResume(loader);
         log("hooks installed");
+    }
+
+    /**
+     * 广告源头拦截：在广告请求/决策阶段直接返回“不展示”，让整页广告、阅读流插页、激励视频等
+     * 根本不被创建或插入分页流，从根上避免“隐藏后留下空白页”的残留。
+     */
+    private void hookAdGates(ClassLoader loader) {
+        // 阅读流广告行（插进翻页流里、占一整页的广告）→ 不再插入
+        hookBool(loader, "com.dragon.read.component.biz.impl.NsAdImpl", "needReadFlowAdLine", false);
+        // 阅读页“看视频换权益”激励视频广告 → 关闭
+        hookBool(loader, "com.dragon.read.component.biz.impl.NsAdImpl", "canReaderVideoAdShow", false);
+        // 阅读器广告加载/请求总闸
+        hookBool(loader, "com.dragon.read.reader.ad.ReaderAdManager", "canLoadAd", false);
+        hookBool(loader, "com.dragon.read.reader.ad.ReaderAdManager", "needInterceptFetchAd", true);
+        // 广告位可用性统一检查（lf3.a 实现 NsAdConfigManagerApi；NsAdImpl 为对外门面）
+        hookBool(loader, "lf3.a", "checkAdAvailable", false);
+        hookBool(loader, "com.dragon.read.component.biz.impl.NsAdImpl", "checkAdAvailable", false);
+        // 全屏广告总开关
+        hookBool(loader, "com.dragon.read.component.NsUtilsDependImpl", "canShowScreenAd", false);
+    }
+
+    private void hookBool(ClassLoader loader, String className, String methodName, final boolean value) {
+        try {
+            Class<?> cls = Class.forName(className, false, loader);
+            int count = 0;
+            for (Method m : cls.getDeclaredMethods()) {
+                if (!m.getName().equals(methodName)) continue;
+                Class<?> rt = m.getReturnType();
+                if (rt != boolean.class && rt != Boolean.class) continue;
+                if (Modifier.isAbstract(m.getModifiers())) continue;
+                try {
+                    m.setAccessible(true);
+                    hook(m).intercept(new XposedInterface.Hooker() {
+                        @Override
+                        public Object intercept(XposedInterface.Chain chain) {
+                            return Boolean.valueOf(value);
+                        }
+                    });
+                    count++;
+                } catch (Throwable t) {
+                    log("gate hook failed: " + className + "#" + methodName + " " + t);
+                }
+            }
+            if (count > 0) {
+                log("gate " + className + "#" + methodName + " -> " + value);
+            } else {
+                log("gate not found: " + className + "#" + methodName);
+            }
+        } catch (Throwable t) {
+            log("gate class not found: " + className + " (" + t + ")");
+        }
+    }
+
+    /**
+     * 底部 tab 栏（BottomTabBarLayout）内部自己维护一个 tab 列表并用约束布局排位，
+     * 不能直接 removeView 子控件（会导致其余 tab 排位错乱）。这里在 P1(ig7.g) 加入 tab 时拦截，
+     * 命中「短剧」「赚钱」就不加入列表与布局，剩余的 tab 由应用自己按 3 个正常排版。
+     */
+    private void hookBottomTabFilter(ClassLoader loader) {
+        try {
+            Class<?> cls = Class.forName("com.dragon.read.widget.BottomTabBarLayout", false, loader);
+            Method target = null;
+            for (Method m : cls.getDeclaredMethods()) {
+                if (m.getName().equals("P1") && m.getParameterCount() == 1) {
+                    target = m;
+                    break;
+                }
+            }
+            if (target == null) {
+                log("bottom tab hook: P1 not found");
+                return;
+            }
+            target.setAccessible(true);
+            hook(target).intercept(new XposedInterface.Hooker() {
+                @Override
+                public Object intercept(XposedInterface.Chain chain) throws Throwable {
+                    Object arg = chain.getArg(0);
+                    if (arg != null) {
+                        try {
+                            Object v = arg.getClass().getMethod("getView").invoke(arg);
+                            if (v instanceof View) {
+                                // 底部「赚钱」tab 的视图内部文案为「福利」（td6.l4），需一并拦截
+                                for (String label : new String[]{"短剧", "赚钱", "福利"}) {
+                                    if (containsText((View) v, label)) {
+                                        log("intercepted bottom tab [" + label + "]");
+                                        return null;
+                                    }
+                                }
+                            }
+                        } catch (Throwable t) {
+                            log("tab P1 inspect failed: " + t);
+                        }
+                    }
+                    return chain.proceed();
+                }
+            });
+            log("bottom tab filter installed");
+        } catch (Throwable t) {
+            log("bottom tab hook failed: " + t);
+        }
     }
 
     private void hookTextViewSetText() {
@@ -82,7 +187,7 @@ public final class FanqieNoChapterActions extends XposedModule {
                                 @Override public void run() { hideWelfareBall(v, true); }
                             });
                         } else if (matchesChapterAction(text)) {
-                            hideView((View) chain.getThisObject(), text);
+                            hideCommentBar((View) chain.getThisObject());
                             Object[] args = chain.getArgs().toArray();
                             args[0] = "";
                             return chain.proceed(args);
@@ -101,47 +206,35 @@ public final class FanqieNoChapterActions extends XposedModule {
             @Override
             public Object intercept(XposedInterface.Chain chain) throws Throwable {
                 Object arg = chain.getArg(0);
-                View target = null;
-                String reason = null;
+                // 先让应用完成 addView（多数页面在 add 之后会立刻同步引用/查找该控件，跳过 add 会 NPE），
+                // 再在下一帧把目标控件从父容器彻底摘除，实现“直接去掉控件”且不破坏布局初始化。
+                Object result = chain.proceed();
                 if (arg instanceof View) {
                     View view = (View) arg;
                     String cls = view.getClass().getName();
                     if (isReaderTopPromo(view)) {
-                        target = view;
-                        reason = "reader top promo";
+                        removeLater(view, "reader top promo");
                     } else if (isPendantHost(cls)) {
-                        target = view;
-                        reason = "welfare pendant";
+                        removeLater(view, "welfare pendant");
                     } else if (COMMENT_BAR.equals(cls)) {
-                        target = view;
-                        reason = "comment bar";
+                        clearCommentBarLater(view);
+                    } else if (hasCommentBarAncestor(view)) {
+                        removeLater(view, "comment bar child");
                     } else if (isReaderAdContainer(cls)) {
-                        target = view;
-                        reason = "reader ad overlay";
+                        removeLater(view, "reader ad overlay");
                     } else if (isFeedTarget(cls)) {
-                        target = view;
-                        reason = cls;
+                        removeLater(view, cls);
                     } else if (view instanceof TextView && isTopTabText(textOf(view))) {
-                        target = view;
-                        reason = TOP_TAB_REASON;
+                        hideTopTab(view);
                     } else if (view instanceof TextView && textOf(view).contains(BANNER_KEYWORD)) {
-                        target = view;
-                        reason = BANNER_KEYWORD;
+                        hideBannerCard(view);
                     } else if (view instanceof TextView && matchesChapterAction(textOf(view))) {
-                        target = view;
-                        reason = textOf(view);
+                        removeLater(view, textOf(view));
+                    } else if (containsNewTarget(view)) {
+                        view.post(new Runnable() {
+                            @Override public void run() { sweepNewTargets(view); }
+                        });
                     }
-                }
-                Object result = chain.proceed();
-                if (target != null) {
-                    if (TOP_TAB_REASON.equals(reason)) hideTopTab(target);
-                    else if (BANNER_KEYWORD.equals(reason)) hideBannerCard(target);
-                    else hideView(target, reason);
-                } else if (arg instanceof View && containsNewTarget((View) arg)) {
-                    final View added = (View) arg;
-                    added.post(new Runnable() {
-                        @Override public void run() { sweepNewTargets(added); }
-                    });
                 }
                 return result;
             }
@@ -151,9 +244,89 @@ public final class FanqieNoChapterActions extends XposedModule {
             hook(ViewGroup.class.getMethod("addView", View.class, int.class)).intercept(h);
             hook(ViewGroup.class.getMethod("addView", View.class, ViewGroup.LayoutParams.class)).intercept(h);
             hook(ViewGroup.class.getMethod("addView", View.class, int.class, ViewGroup.LayoutParams.class)).intercept(h);
+            // 有些容器（如阅读页分页容器）走 addViewInLayout 直接挂载，不经过 addView
+            for (Method m : ViewGroup.class.getDeclaredMethods()) {
+                if (!"addViewInLayout".equals(m.getName())) continue;
+                if (m.getParameterCount() < 3 || m.getParameterTypes()[0] != View.class) continue;
+                try {
+                    m.setAccessible(true);
+                    hook(m).intercept(h);
+                } catch (Throwable t) {
+                    log("addViewInLayout hook failed: " + t);
+                }
+            }
         } catch (Throwable t) {
             log("addView hook failed: " + t);
         }
+    }
+
+    private void hideCommentBar(View view) {
+        try {
+            View cur = view;
+            for (int i = 0; i < 14; i++) {
+                Object parent = cur.getParent();
+                if (!(parent instanceof View)) break;
+                View pv = (View) parent;
+                if (COMMENT_BAR.equals(pv.getClass().getName())) {
+                    clearCommentBar(pv);
+                    return;
+                }
+                cur = pv;
+            }
+        } catch (Throwable ignored) {
+        }
+        hideView(view, textOf(view));
+    }
+
+    private void removeLater(final View view, final String reason) {
+        try {
+            view.post(new Runnable() {
+                @Override public void run() { hideView(view, reason); }
+            });
+        } catch (Throwable t) {
+            hideView(view, reason);
+        }
+    }
+
+    private void clearCommentBarLater(final View bar) {
+        try {
+            bar.post(new Runnable() {
+                @Override public void run() { clearCommentBar(bar); }
+            });
+        } catch (Throwable t) {
+            clearCommentBar(bar);
+        }
+    }
+
+    /**
+     * 章节末互动栏（开启评论/送礼物）：应用会把外层 comment.reader.a 反复重新挂回页面，
+     * 直接摘外层会触发毫秒级重新挂载循环；因此保留空壳，把里面所有子控件（按钮/图标）直接移除。
+     */
+    private void clearCommentBar(final View bar) {
+        try {
+            if (!(bar instanceof ViewGroup)) return;
+            ViewGroup g = (ViewGroup) bar;
+            if (g.getChildCount() == 0) return;
+            g.removeAllViews();
+            log("cleared [comment bar] children=0");
+        } catch (Throwable t) {
+            log("clearCommentBar failed: " + t);
+        }
+    }
+
+    private static boolean hasCommentBarAncestor(View view) {
+        try {
+            View cur = view;
+            for (int i = 0; i < 5; i++) {
+                Object p = cur.getParent();
+                if (!(p instanceof View)) return false;
+                View pv = (View) p;
+                if (COMMENT_BAR.equals(pv.getClass().getName())) return true;
+                cur = pv;
+            }
+        } catch (Throwable ignored) {
+        }
+        return false;
     }
 
     private static boolean isReaderAdContainer(String cls) {
@@ -192,6 +365,8 @@ public final class FanqieNoChapterActions extends XposedModule {
                             hideView(v, "reader top promo");
                         } else if (isPendantHost(v.getClass().getName())) {
                             hideView(v, "welfare pendant");
+                        } else if (COMMENT_BAR.equals(v.getClass().getName())) {
+                            clearCommentBar(v);
                         } else if (isReaderAdBar(v) && containsNewTarget(v)) {
                             hideView(v, "reader ad entry");
                         } else if (isReaderAdContainer(v.getClass().getName())) {
@@ -272,13 +447,11 @@ public final class FanqieNoChapterActions extends XposedModule {
             hideView(view, "welfare pendant");
             return;
         } else if (COMMENT_BAR.equals(cls)) {
-            hideView(view, "comment bar");
+            clearCommentBar(view);
             return;
         } else if (isReaderAdContainer(cls)) {
             hideView(view, "reader ad overlay");
             return;
-        } else if (BOTTOM_TAB.equals(cls)) {
-            hideShortSeriesTab((ViewGroup) view);
         } else if (isFeedTarget(cls)) {
             hideView(view, cls);
             return;
@@ -293,13 +466,14 @@ public final class FanqieNoChapterActions extends XposedModule {
         } else if (view instanceof TextView && isWelfareText(textOf(view))) {
             hideWelfareBall(view, true);
         } else if (view instanceof TextView && matchesChapterAction(textOf(view))) {
-            hideView(view, textOf(view));
+            hideCommentBar(view);
         }
         if (view instanceof ViewGroup) {
             ViewGroup group = (ViewGroup) view;
-            for (int i = 0; i < group.getChildCount(); i++) {
+            for (int i = group.getChildCount() - 1; i >= 0; i--) {
                 try {
-                    sweep(group.getChildAt(i));
+                    View child = group.getChildAt(i);
+                    if (child != null) sweep(child);
                 } catch (Throwable ignored) {
                 }
             }
@@ -308,15 +482,75 @@ public final class FanqieNoChapterActions extends XposedModule {
 
     private static final String[] HIDE_BOTTOM_TABS = {"短剧", "赚钱"};
 
-    private void hideShortSeriesTab(ViewGroup bar) {
-        for (int i = 0; i < bar.getChildCount(); i++) {
-            View child = bar.getChildAt(i);
-            for (String label : HIDE_BOTTOM_TABS) {
-                if (containsText(child, label)) {
-                    hideView(child, "bottom tab [" + label + "]");
+    private static String collectTexts(View view) {
+        StringBuilder sb = new StringBuilder();
+        collectTexts(view, sb, 0);
+        return sb.toString();
+    }
+
+    private static void collectTexts(View view, StringBuilder sb, int depth) {
+        if (depth > 6 || sb.length() > 200) return;
+        if (view instanceof TextView) {
+            String t = textOf(view);
+            if (t != null && t.length() > 0) sb.append(t).append('|');
+        }
+        if (view instanceof ViewGroup) {
+            ViewGroup g = (ViewGroup) view;
+            for (int i = 0; i < g.getChildCount(); i++) {
+                collectTexts(g.getChildAt(i), sb, depth + 1);
+            }
+        }
+    }
+
+    private static boolean isBottomTabLabel(String text) {
+        if (text == null) return false;
+        String t = text.trim();
+        for (String label : HIDE_BOTTOM_TABS) {
+            if (label.equals(t)) return true;
+        }
+        return false;
+    }
+
+    /**
+     * 个别底部 tab（「赚钱」）的文字在 P1 加入时尚未设置，P1 拦不到；
+     * 在文字设置时把它从 BottomTabBarLayout 的 tabButtonList 和子视图里一起摘掉，
+     * 保证应用自己的列表长度与子视图数一致，剩余 tab 才能正常排版。
+     */
+    private void dropBottomTab(View textView, String label) {
+        try {
+            View cur = textView;
+            View tabRoot = null;
+            View bar = null;
+            for (int i = 0; i < 8; i++) {
+                Object parent = cur.getParent();
+                if (!(parent instanceof View)) break;
+                View pv = (View) parent;
+                if ("com.dragon.read.widget.BottomTabBarLayout".equals(pv.getClass().getName())) {
+                    bar = pv;
+                    tabRoot = cur;
                     break;
                 }
+                cur = pv;
             }
+            if (bar == null || tabRoot == null) return;
+            try {
+                Method gl = bar.getClass().getMethod("getTabButtonList");
+                Object listObj = gl.invoke(bar);
+                if (listObj instanceof java.util.List) {
+                    java.util.List list = (java.util.List) listObj;
+                    for (int i = list.size() - 1; i >= 0; i--) {
+                        Object g = list.get(i);
+                        Object gv = g.getClass().getMethod("getView").invoke(g);
+                        if (gv == tabRoot) list.remove(i);
+                    }
+                }
+            } catch (Throwable t) {
+                log("dropBottomTab list failed: " + t);
+            }
+            hideView(tabRoot, "bottom tab [" + label + "]");
+            bar.requestLayout();
+        } catch (Throwable t) {
+            log("dropBottomTab failed: " + t);
         }
     }
 
@@ -582,23 +816,25 @@ public final class FanqieNoChapterActions extends XposedModule {
      */
     private void hideWelfareBall(final View view, boolean allowRetry) {
         try {
+            // 隐藏页面（如已被拦截的「福利」tab 页）里也有同名「福利」文字，其祖先为 GONE/INVISIBLE，
+            // 不是悬浮球，直接忽略，不做任何重试（否则每次 setText 都会触发一轮无效扫描）。
+            View anc = view;
+            for (int i = 0; i < 14; i++) {
+                if (anc.getVisibility() != View.VISIBLE) return;
+                Object p = anc.getParent();
+                if (!(p instanceof View)) break;
+                anc = (View) p;
+            }
             int sw = view.getResources().getDisplayMetrics().widthPixels;
             int sh = view.getResources().getDisplayMetrics().heightPixels;
-            log("welfare match cls=" + view.getClass().getName() + " id=" + idName(view)
-                    + " " + view.getWidth() + "x" + view.getHeight());
             View cur = view;
             View best = null;
             for (int i = 0; i < 14; i++) {
                 Object parent = cur.getParent();
-                if (!(parent instanceof View)) {
-                    log("welfare ancestor[" + i + "] end");
-                    break;
-                }
+                if (!(parent instanceof View)) break;
                 View pv = (View) parent;
                 int w = pv.getWidth();
                 int h = pv.getHeight();
-                log("welfare ancestor[" + i + "] " + pv.getClass().getName() + " id=" + idName(pv)
-                        + " " + w + "x" + h + " click=" + pv.isClickable() + " vis=" + pv.getVisibility());
                 if (w <= 0 || h <= 0) break;
                 if (w <= sw * 0.40f && h <= sh * 0.45f) {
                     best = pv;
@@ -612,9 +848,7 @@ public final class FanqieNoChapterActions extends XposedModule {
                     view.postDelayed(new Runnable() {
                         @Override public void run() { hideWelfareBall(view, false); }
                     }, 250);
-                    return;
                 }
-                log("welfare skipped: small container not found");
                 return;
             }
             int[] loc = new int[2];
@@ -622,8 +856,6 @@ public final class FanqieNoChapterActions extends XposedModule {
             int right = loc[0] + best.getWidth();
             if (right >= sw * 0.70f) {
                 hideView(best, "welfare floating button");
-            } else {
-                log("welfare skipped: not right-aligned right=" + right + " sw=" + sw);
             }
         } catch (Throwable t) {
             log("hideWelfareBall failed: " + t);
@@ -639,12 +871,33 @@ public final class FanqieNoChapterActions extends XposedModule {
         return "";
     }
 
-    private void hideView(View view, String reason) {
+    /**
+     * 直接移除控件：从父容器 removeView 彻底摘除，而不是 setVisibility(GONE) 留占位。
+     * 摘除瞬间若父容器正在 layout（抛异常），post 到下一帧重试。
+     */
+    private void hideView(final View view, String reason) {
         try {
-            view.setVisibility(View.GONE);
-            view.setEnabled(false);
-            log("hidden [" + reason + "] " + view.getClass().getName());
-        } catch (Throwable ignored) {
+            Object parent = view.getParent();
+            if (parent instanceof ViewGroup) {
+                ((ViewGroup) parent).removeView(view);
+                log("removed [" + reason + "] " + view.getClass().getName());
+            } else {
+                log("skipped detached [" + reason + "] " + view.getClass().getName());
+            }
+        } catch (Throwable t) {
+            log("remove failed, retry [" + reason + "] " + view.getClass().getName() + ": " + t);
+            try {
+                view.post(new Runnable() {
+                    @Override public void run() {
+                        try {
+                            Object parent = view.getParent();
+                            if (parent instanceof ViewGroup) ((ViewGroup) parent).removeView(view);
+                        } catch (Throwable ignored) {
+                        }
+                    }
+                });
+            } catch (Throwable ignored) {
+            }
         }
     }
 
