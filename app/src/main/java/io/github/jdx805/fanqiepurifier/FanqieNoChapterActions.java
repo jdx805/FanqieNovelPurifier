@@ -37,6 +37,10 @@ public final class FanqieNoChapterActions extends XposedModule {
     // 阅读页右上角活动胶囊（「去赚更多」「邀请好友免广告30天」等）
     private static final String READER_TOP_PROMO_ID_SUFFIX = ":id/h1a";
 
+    private static final android.os.Handler MAIN_HANDLER =
+            new android.os.Handler(android.os.Looper.getMainLooper());
+    private static final long REMOVE_DELAY_MS = 32;
+
     private volatile boolean shelfJumped = false;
     private static volatile String currentActivity = "";
 
@@ -280,9 +284,11 @@ public final class FanqieNoChapterActions extends XposedModule {
 
     private void removeLater(final View view, final String reason) {
         try {
-            view.post(new Runnable() {
+            // 用主线程 Handler 延迟到当前布局/挂载流程结束后再移除：
+            // view.post 在未 attach 的控件上会在 dispatchAttachedToWindow 时同步执行，可能恰好在布局中摘除控件。
+            MAIN_HANDLER.postDelayed(new Runnable() {
                 @Override public void run() { hideView(view, reason); }
-            });
+            }, REMOVE_DELAY_MS);
         } catch (Throwable t) {
             hideView(view, reason);
         }
@@ -290,9 +296,9 @@ public final class FanqieNoChapterActions extends XposedModule {
 
     private void clearCommentBarLater(final View bar) {
         try {
-            bar.post(new Runnable() {
+            MAIN_HANDLER.postDelayed(new Runnable() {
                 @Override public void run() { clearCommentBar(bar); }
-            });
+            }, REMOVE_DELAY_MS);
         } catch (Throwable t) {
             clearCommentBar(bar);
         }
@@ -341,6 +347,29 @@ public final class FanqieNoChapterActions extends XposedModule {
         return cls != null && (cls.contains("BSFeedTitleHeaderView")
                 || cls.contains("BsRecommendBgView")
                 || cls.contains("StaggeredFeedLayout"));
+    }
+
+    /**
+     * StaggeredFeedLayout 在书架（推荐瀑布流）、「我的」（底部推荐流）、书城（主内容列表）都用。
+     * 书架和「我的」的推荐流要移除；书城的主列表不能动。书城页的祖先链里有 BookMallCoordinatorLayout /
+     * InterceptSelectViewPager，据此排除。
+     * 另外「我的」推荐流里是 Compose 卡片，必须在布局帧之间（Handler 延迟）再摘，不能在挂载/布局中摘。
+     */
+    private static boolean isRemovableFeed(View view) {
+        try {
+            View cur = view;
+            for (int i = 0; i < 30; i++) {
+                Object p = cur.getParent();
+                if (!(p instanceof View)) break;
+                cur = (View) p;
+                String cn = cur.getClass().getName();
+                if (cn.contains("BookMallCoordinatorLayout") || cn.contains("InterceptSelectViewPager")) {
+                    return false; // 书城主列表
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        return true;
     }
 
     /**
@@ -667,10 +696,9 @@ public final class FanqieNoChapterActions extends XposedModule {
                 }
                 cur = pv;
             }
+            // 不在 SlidingTabLayout 中（例如「我的」页的收藏/圈子入口）不动
             if (inSlidingTab && tab != null) {
                 hideView(tab, TOP_TAB_REASON + " [" + textOf(view) + "]");
-            } else {
-                log("top tab skipped: not in SlidingTabLayout (" + textOf(view) + ")");
             }
         } catch (Throwable t) {
             log("hideTopTab failed: " + t);
@@ -877,10 +905,30 @@ public final class FanqieNoChapterActions extends XposedModule {
      */
     private void hideView(final View view, String reason) {
         try {
+            String vcn = view.getClass().getName();
+            if (vcn.contains("StaggeredFeedLayout") && !isRemovableFeed(view)) {
+                return; // 书城主列表，不是推荐流，不能移除
+            }
             Object parent = view.getParent();
+            // SuperSwipeRefreshLayout 会缓存内容子控件（getTargetView）并在 onMeasure/onLayout 里继续布局它；
+            // 只摘掉内层 feed 会让它对已脱窗的旧引用重新 measure/layout（Compose 直接崩），
+            // 因此推荐流直接挂在该刷新布局下时，把整个刷新容器一起摘掉。
+            if (parent instanceof View && "com.dragon.read.widget.refresh.SuperSwipeRefreshLayout"
+                    .equals(parent.getClass().getName())) {
+                View host = (View) parent;
+                Object hostParent = host.getParent();
+                if (hostParent instanceof ViewGroup) {
+                    ((ViewGroup) hostParent).removeView(host);
+                    log("removed [" + reason + "] " + vcn + " with SuperSwipeRefreshLayout from "
+                            + hostParent.getClass().getName() + ":" + idName((View) hostParent));
+                    return;
+                }
+            }
             if (parent instanceof ViewGroup) {
                 ((ViewGroup) parent).removeView(view);
-                log("removed [" + reason + "] " + view.getClass().getName());
+                log("removed [" + reason + "] " + vcn + " from "
+                        + parent.getClass().getName() + ":" + idName((View) parent)
+                        + " size=" + view.getWidth() + "x" + view.getHeight());
             } else {
                 log("skipped detached [" + reason + "] " + view.getClass().getName());
             }
