@@ -52,5 +52,5 @@
 - 本模块仅供个人学习、研究与技术交流使用，请勿用于商业或非法用途。
 - 本模块可能导致应用异常、闪退或功能受限，使用风险由使用者自行承担。
 - 本模块不收集、上传任何用户数据，不修改账号信息；因使用本模块产生的账号、财产损失，作者不承担责任。
-- 本模块部分代码与思路参考 [FanqieHook](https://github.com/afwfv/FanqieHook) 与 [fanqie-customizer](https://github.com/mianxyz/fanqie-customizer)，版权归原作者所有；如有侵权，请联系作者删除。
+- 本模块为独立编写的 Java 实现，广告位分类名单与广告闸门思路改编自 [FanqieHook](https://github.com/afwfv/FanqieHook)（MIT License，Copyright (c) 2026 afwfv），功能设计与部分拦截思路参考 [fanqie-customizer](https://github.com/mianxyz/fanqie-customizer)（Pulp，GPL-3.0，仅思路参考，未复制其代码）。完整声明与许可证文本见根目录 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
 - 下载、安装即视为已阅读并同意本声明。

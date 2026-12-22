@@ -64,7 +64,9 @@ public final class FanqieNoChapterActions extends XposedModule {
 
     /**
      * 被动广告位拦截名单之外，用户主动点击的奖励视频/金币位保持放行。
-     * 名单移植自 Pulp / FanqieHook 的广告位分类（见 FanqieAdPositionRules.PRESERVED_POSITIONS）。
+     * 广告位分类名单改编自 FanqieHook（Copyright (c) 2026 afwfv，MIT License，
+     * app/src/main/java/dev/operit/fanqiehook/hooks/AdHooks.kt）；
+     * 分类思路同时参考 fanqie-customizer（Pulp，GPL-3.0，FanqieAdPositionRules.kt）。
      */
     private static final Set<String> PRESERVED_AD_POSITIONS = Collections.unmodifiableSet(new HashSet<String>(Arrays.asList(
             "reader_gold_coin_popup",
@@ -284,8 +286,10 @@ public final class FanqieNoChapterActions extends XposedModule {
     }
 
     /**
-     * 广告位按位置过滤（移植自 Pulp / FanqieHook）：用户主动点击的奖励视频/金币位放行，
+     * 广告位按位置过滤：用户主动点击的奖励视频/金币位放行，
      * 其它被动广告位（阅读插页、贴片、开屏等）在 checkAdAvailable 阶段直接拒绝。
+     * 拦截思路参考 FanqieHook（MIT）与 fanqie-customizer（Pulp，GPL-3.0），
+     * 本模块为独立 Java 实现，未复制二者代码。
      */
     private void hookAdPositionFilter(ClassLoader loader) {
         String[] targets = {"com.dragon.read.component.biz.impl.NsAdImpl", "lf3.a"};
@@ -345,7 +349,7 @@ public final class FanqieNoChapterActions extends XposedModule {
 
     /**
      * SplashHelper.a(Boolean) 返回广告获取的 Single；直接返回 Single.error(CancellationException)，
-     * 让宿主按「无广告」分支继续启动，同时保留归因逻辑（与 Pulp / FanqieHook 一致）。
+     * 让宿主按「无广告」分支继续启动，同时保留归因逻辑（参考 FanqieHook 的 SplashHelper 处理）。
      */
     private void hookSplashHelper(ClassLoader loader) {
         try {
@@ -1131,8 +1135,9 @@ public final class FanqieNoChapterActions extends XposedModule {
     }
 
     /**
-     * 默认打开的底部导航：参考 Pulp 的思路，在 MainFragmentActivity 启动时直接替换
-     * 初始 tab 分发参数（BottomTabBarItemType 枚举），而不是靠找文字点按钮。
+     * 默认打开的底部导航：参考 fanqie-customizer（Pulp，GPL-3.0）的思路，
+     * 在 MainFragmentActivity 启动时直接替换初始 tab 分发参数（BottomTabBarItemType 枚举），
+     * 而不是靠找文字点按钮。本模块按 7.3.7.33 重新定位并独立实现。
      * 7.3.7.33 对应 L1()（返回目标 tab 枚举）与 m2(BottomTabBarItemType,boolean,boolean,String,boolean)。
      */
     private void hookStartupTab(ClassLoader loader) {
