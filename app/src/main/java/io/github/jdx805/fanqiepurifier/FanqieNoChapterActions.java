@@ -1,12 +1,18 @@
 package io.github.jdx805.fanqiepurifier;
 
 import android.app.Activity;
+import android.content.Context;
+import android.content.Intent;
+import android.os.Bundle;
 import android.view.View;
 import android.view.ViewGroup;
 import android.widget.TextView;
 
+import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
+import java.util.List;
+import java.util.WeakHashMap;
 
 import io.github.libxposed.api.XposedInterface;
 import io.github.libxposed.api.XposedModule;
@@ -44,19 +50,51 @@ public final class FanqieNoChapterActions extends XposedModule {
     private volatile boolean shelfJumped = false;
     private static volatile String currentActivity = "";
 
+    private static final String TAB_TYPE_CLASS = "com.dragon.read.rpc.model.BottomTabBarItemType";
+    private static volatile boolean startupResolved = false;
+    private static final WeakHashMap<Activity, Boolean> STARTUP_PENDING = new WeakHashMap<>();
+    private static volatile int jumpAttempts = 0;
+
     @Override
     public void onPackageReady(XposedModuleInterface.PackageReadyParam param) {
         if (!HOST.equals(param.getPackageName())) return;
         log("module loaded api=" + getApiVersion());
+        Context app = currentApplication();
+        Config.loadFromProvider(app);
+        log("settings enabled=" + Config.enabled + " defaultTab=" + Config.defaultTab
+                + " ads=" + Config.ads + " commentBar=" + Config.commentBar
+                + " bottomTabs=" + Config.bottomTabs + " feeds=" + Config.feeds
+                + " banner=" + Config.banner + " topTabs=" + Config.topTabs
+                + " readerAdBar=" + Config.readerAdBar + " topPromo=" + Config.topPromo
+                + " welfare=" + Config.welfare + " adCloseHint=" + Config.adCloseHint);
+        if (!Config.enabled) {
+            log("module disabled by settings");
+            return;
+        }
         ClassLoader loader = param.getClassLoader();
-        hookAdGates(loader);
-        hookBottomTabFilter(loader);
+        if (Config.ads) {
+            hookAdGates(loader);
+            hookReaderAdInsertion(loader);
+        }
+        if (Config.bottomTabs) hookBottomTabFilter(loader);
+        if (Config.commentBar) hookCommentPage(loader);
         hookTextViewSetText();
         hookViewGroupAddView();
         hookVisibility();
         hookActivityResume();
         hookMainResume(loader);
+        hookStartupTab(loader);
         log("hooks installed");
+    }
+
+    private static Context currentApplication() {
+        try {
+            Class<?> at = Class.forName("android.app.ActivityThread");
+            Object app = at.getMethod("currentApplication").invoke(null);
+            if (app instanceof Context) return (Context) app;
+        } catch (Throwable ignored) {
+        }
+        return null;
     }
 
     /**
@@ -107,6 +145,114 @@ public final class FanqieNoChapterActions extends XposedModule {
             }
         } catch (Throwable t) {
             log("gate class not found: " + className + " (" + t + ")");
+        }
+    }
+
+    /**
+     * 阅读流整页广告的「插入分页流」链路。
+     * 仅关掉广告可用性开关还不够：分页器的拦截器仍可能把 ReaderAdPageData 当成一页插进翻页流，
+     * 广告内容被拦掉后这一页就成了空白页。这里在插入阶段直接拦截，让广告页根本不进入分页流。
+     */
+    private void hookReaderAdInsertion(ClassLoader loader) {
+        // 品牌整页广告拦截器（interceptNextPage / interceptPreviousPage）
+        hookReturnConst(loader, "com.dragon.read.reader.depend.interceptors.b", "b", 1, Boolean.FALSE);
+        hookReturnConst(loader, "com.dragon.read.reader.depend.interceptors.b", "c", 1, Boolean.FALSE);
+        // 小卡动态广告页拦截器
+        hookReturnConst(loader, "com.dragon.read.reader.depend.interceptors.c", "b", 1, Boolean.FALSE);
+        hookReturnConst(loader, "com.dragon.read.reader.depend.interceptors.c", "c", 1, Boolean.FALSE);
+        // 异步动态插页广告
+        hookReturnConst(loader, "com.dragon.read.ad.dynamicrequest.facade.ReadFlowAdDynamicInsertFacade",
+                "d", 2, null);
+        // 阅读流迷你广告行
+        hookReturnConst(loader, "com.dragon.read.reader.ad.readflow.ReadFlowVerticalMiniAdHelper",
+                "a", 2, null);
+        // 阅读页品牌全屏广告插入
+        hookReturnConst(loader, "com.dragon.read.component.biz.impl.NsAdImpl",
+                "tryAddBrandSplashOriginAdForReader", 3, null);
+    }
+
+    /**
+     * 章节末「开启评论 / 送礼物 / 看视频领金币」互动页源头拦截：
+     * ih6.l#a(wk7.d) 是全书唯一 new ih6.n(CommentPageData) 并加入分页列表的位置。
+     * 在它执行完后把 ih6.n 从 wk7.b$a.c 分页列表中直接删除，分页器不再生成这一页，
+     * 避免“清空控件后仍保留整页空壳”的空白页。
+     */
+    private void hookCommentPage(ClassLoader loader) {
+        try {
+            final Class<?> handlerCls = Class.forName("ih6.l", false, loader);
+            final Class<?> ctxCls = Class.forName("wk7.d", false, loader);
+            final Method handler = handlerCls.getDeclaredMethod("a", ctxCls);
+            final Field ctxField = ctxCls.getDeclaredField("a");
+            ctxField.setAccessible(true);
+            final Field listField = ctxField.getType().getDeclaredField("c");
+            listField.setAccessible(true);
+            final Class<?> commentPageCls = Class.forName("ih6.n", false, loader);
+            handler.setAccessible(true);
+            hook(handler).intercept(new XposedInterface.Hooker() {
+                @Override
+                public Object intercept(XposedInterface.Chain chain) throws Throwable {
+                    Object result = chain.proceed();
+                    try {
+                        Object ctx = chain.getArg(0);
+                        if (ctx == null) return result;
+                        Object holder = ctxField.get(ctx);
+                        if (holder == null) return result;
+                        Object raw = listField.get(holder);
+                        if (!(raw instanceof List)) return result;
+                        List<?> pages = (List<?>) raw;
+                        int removed = 0;
+                        for (Object p : pages.toArray()) {
+                            if (p != null && commentPageCls.isInstance(p) && pages.remove(p)) {
+                                removed++;
+                            }
+                        }
+                        if (removed > 0) {
+                            log("removed [comment page] ih6.n count=" + removed + " pages=" + pages.size());
+                        }
+                    } catch (Throwable t) {
+                        log("comment page cleanup failed: " + t);
+                    }
+                    return result;
+                }
+            });
+            log("comment page hook installed: ih6.l#a");
+        } catch (Throwable t) {
+            log("comment page hook failed: " + t);
+        }
+    }
+
+    private void hookReturnConst(ClassLoader loader, String className, String methodName,
+                                 int paramCount, final Object result) {
+        try {
+            Class<?> cls = Class.forName(className, false, loader);
+            final int[] hits = new int[1];
+            int count = 0;
+            for (Method m : cls.getDeclaredMethods()) {
+                if (!m.getName().equals(methodName) || m.getParameterTypes().length != paramCount) continue;
+                if (Modifier.isAbstract(m.getModifiers())) continue;
+                Class<?> rt = m.getReturnType();
+                if (result == null ? rt != void.class
+                        : !(rt == boolean.class || rt == Boolean.class || rt.isInstance(result))) continue;
+                try {
+                    m.setAccessible(true);
+                    hook(m).intercept(new XposedInterface.Hooker() {
+                        @Override
+                        public Object intercept(XposedInterface.Chain chain) {
+                            if (hits[0] < 20) {
+                                log("insert blocked " + className + "#" + methodName + " hit=" + (++hits[0]));
+                            }
+                            return result;
+                        }
+                    });
+                    count++;
+                } catch (Throwable t) {
+                    log("insert gate hook failed: " + className + "#" + methodName + " " + t);
+                }
+            }
+            log(count > 0 ? "insert gate " + className + "#" + methodName + " -> " + result
+                    : "insert gate not found: " + className + "#" + methodName);
+        } catch (Throwable t) {
+            log("insert gate class not found: " + className + " (" + t + ")");
         }
     }
 
@@ -168,29 +314,29 @@ public final class FanqieNoChapterActions extends XposedModule {
                     Object arg = chain.getArg(0);
                     if (arg instanceof CharSequence) {
                         String text = arg.toString();
-                        if (isAdCloseHint(text)) {
+                        if (Config.adCloseHint && isAdCloseHint(text)) {
                             // 章节末全屏广告页的返回提示「< 点击关闭广告并退出小说」：清空文案
                             Object[] args = chain.getArgs().toArray();
                             args[0] = "";
                             return chain.proceed(args);
-                        } else if (isTopTabText(text)) {
+                        } else if (Config.topTabs && isTopTabText(text)) {
                             final View v = (View) chain.getThisObject();
                             v.post(new Runnable() {
                                 @Override public void run() { hideTopTab(v); }
                             });
-                        } else if (text.contains(BANNER_KEYWORD)) {
+                        } else if (Config.banner && text.contains(BANNER_KEYWORD)) {
                             final View v = (View) chain.getThisObject();
                             v.post(new Runnable() {
                                 @Override public void run() { hideBannerCard(v); }
                             });
-                        } else if (isReaderAdText(text)) {
+                        } else if (Config.readerAdBar && isReaderAdText(text)) {
                             hideReaderAdEntry((View) chain.getThisObject(), true);
-                        } else if (isWelfareText(text)) {
+                        } else if (Config.welfare && isWelfareText(text)) {
                             final View v = (View) chain.getThisObject();
                             v.post(new Runnable() {
                                 @Override public void run() { hideWelfareBall(v, true); }
                             });
-                        } else if (matchesChapterAction(text)) {
+                        } else if (Config.commentBar && matchesChapterAction(text)) {
                             hideCommentBar((View) chain.getThisObject());
                             Object[] args = chain.getArgs().toArray();
                             args[0] = "";
@@ -216,23 +362,23 @@ public final class FanqieNoChapterActions extends XposedModule {
                 if (arg instanceof View) {
                     View view = (View) arg;
                     String cls = view.getClass().getName();
-                    if (isReaderTopPromo(view)) {
+                    if (Config.topPromo && isReaderTopPromo(view)) {
                         removeLater(view, "reader top promo");
-                    } else if (isPendantHost(cls)) {
+                    } else if (Config.welfare && isPendantHost(cls)) {
                         removeLater(view, "welfare pendant");
-                    } else if (COMMENT_BAR.equals(cls)) {
+                    } else if (Config.commentBar && COMMENT_BAR.equals(cls)) {
                         clearCommentBarLater(view);
-                    } else if (hasCommentBarAncestor(view)) {
+                    } else if (Config.commentBar && hasCommentBarAncestor(view)) {
                         removeLater(view, "comment bar child");
-                    } else if (isReaderAdContainer(cls)) {
+                    } else if (Config.ads && isReaderAdContainer(cls)) {
                         removeLater(view, "reader ad overlay");
-                    } else if (isFeedTarget(cls)) {
+                    } else if (Config.feeds && isFeedTarget(cls)) {
                         removeLater(view, cls);
-                    } else if (view instanceof TextView && isTopTabText(textOf(view))) {
+                    } else if (Config.topTabs && view instanceof TextView && isTopTabText(textOf(view))) {
                         hideTopTab(view);
-                    } else if (view instanceof TextView && textOf(view).contains(BANNER_KEYWORD)) {
+                    } else if (Config.banner && view instanceof TextView && textOf(view).contains(BANNER_KEYWORD)) {
                         hideBannerCard(view);
-                    } else if (view instanceof TextView && matchesChapterAction(textOf(view))) {
+                    } else if (Config.commentBar && view instanceof TextView && matchesChapterAction(textOf(view))) {
                         removeLater(view, textOf(view));
                     } else if (containsNewTarget(view)) {
                         view.post(new Runnable() {
@@ -265,6 +411,7 @@ public final class FanqieNoChapterActions extends XposedModule {
     }
 
     private void hideCommentBar(View view) {
+        if (!Config.commentBar) return;
         try {
             View cur = view;
             for (int i = 0; i < 14; i++) {
@@ -309,6 +456,7 @@ public final class FanqieNoChapterActions extends XposedModule {
      * 直接摘外层会触发毫秒级重新挂载循环；因此保留空壳，把里面所有子控件（按钮/图标）直接移除。
      */
     private void clearCommentBar(final View bar) {
+        if (!Config.commentBar) return;
         try {
             if (!(bar instanceof ViewGroup)) return;
             ViewGroup g = (ViewGroup) bar;
@@ -390,20 +538,20 @@ public final class FanqieNoChapterActions extends XposedModule {
                     Object result = chain.proceed();
                     if (vis == View.VISIBLE) {
                         final View v = (View) chain.getThisObject();
-                        if (isReaderTopPromo(v)) {
+                        if (Config.topPromo && isReaderTopPromo(v)) {
                             hideView(v, "reader top promo");
-                        } else if (isPendantHost(v.getClass().getName())) {
+                        } else if (Config.welfare && isPendantHost(v.getClass().getName())) {
                             hideView(v, "welfare pendant");
-                        } else if (COMMENT_BAR.equals(v.getClass().getName())) {
+                        } else if (Config.commentBar && COMMENT_BAR.equals(v.getClass().getName())) {
                             clearCommentBar(v);
-                        } else if (isReaderAdBar(v) && containsNewTarget(v)) {
+                        } else if (Config.readerAdBar && isReaderAdBar(v) && containsNewTarget(v)) {
                             hideView(v, "reader ad entry");
-                        } else if (isReaderAdContainer(v.getClass().getName())) {
+                        } else if (Config.ads && isReaderAdContainer(v.getClass().getName())) {
                             hideView(v, "reader ad overlay");
                         } else if (v instanceof TextView) {
                             String t = textOf(v);
-                            if (isReaderAdText(t)) hideReaderAdEntry(v, true);
-                            else if (isWelfareText(t)) hideWelfareBall(v, true);
+                            if (Config.readerAdBar && isReaderAdText(t)) hideReaderAdEntry(v, true);
+                            else if (Config.welfare && isWelfareText(t)) hideWelfareBall(v, true);
                         } else if (v instanceof ViewGroup && containsNewTarget(v)) {
                             v.post(new Runnable() {
                                 @Override public void run() { sweepNewTargets(v); }
@@ -469,32 +617,32 @@ public final class FanqieNoChapterActions extends XposedModule {
 
     private void sweep(View view) {
         String cls = view.getClass().getName();
-        if (isReaderTopPromo(view)) {
+        if (Config.topPromo && isReaderTopPromo(view)) {
             hideView(view, "reader top promo");
             return;
-        } else if (isPendantHost(cls)) {
+        } else if (Config.welfare && isPendantHost(cls)) {
             hideView(view, "welfare pendant");
             return;
-        } else if (COMMENT_BAR.equals(cls)) {
+        } else if (Config.commentBar && COMMENT_BAR.equals(cls)) {
             clearCommentBar(view);
             return;
-        } else if (isReaderAdContainer(cls)) {
+        } else if (Config.ads && isReaderAdContainer(cls)) {
             hideView(view, "reader ad overlay");
             return;
-        } else if (isFeedTarget(cls)) {
+        } else if (Config.feeds && isFeedTarget(cls)) {
             hideView(view, cls);
             return;
-        } else if (view instanceof TextView && isTopTabText(textOf(view))) {
+        } else if (view instanceof TextView && Config.topTabs && isTopTabText(textOf(view))) {
             hideTopTab(view);
-        } else if (view instanceof TextView && textOf(view).contains(BANNER_KEYWORD)) {
+        } else if (view instanceof TextView && Config.banner && textOf(view).contains(BANNER_KEYWORD)) {
             hideBannerCard(view);
-        } else if (view instanceof TextView && isReaderAdText(textOf(view))) {
+        } else if (view instanceof TextView && Config.readerAdBar && isReaderAdText(textOf(view))) {
             hideReaderAdEntry(view, true);
-        } else if (view instanceof TextView && isAdCloseHint(textOf(view))) {
+        } else if (view instanceof TextView && Config.adCloseHint && isAdCloseHint(textOf(view))) {
             ((TextView) view).setText("");
-        } else if (view instanceof TextView && isWelfareText(textOf(view))) {
+        } else if (view instanceof TextView && Config.welfare && isWelfareText(textOf(view))) {
             hideWelfareBall(view, true);
-        } else if (view instanceof TextView && matchesChapterAction(textOf(view))) {
+        } else if (view instanceof TextView && Config.commentBar && matchesChapterAction(textOf(view))) {
             hideCommentBar(view);
         }
         if (view instanceof ViewGroup) {
@@ -583,21 +731,208 @@ public final class FanqieNoChapterActions extends XposedModule {
         }
     }
 
-    private void jumpToShelf(Activity activity) {
-        if (shelfJumped) return;
-        View root = activity.getWindow().getDecorView();
-        View shelf = findText(root, "书架");
-        if (shelf == null) return;
-        View target = shelf;
-        while (target != null && !target.isClickable()) {
-            Object parent = target.getParent();
-            target = parent instanceof View ? (View) parent : null;
+    /**
+     * 默认打开的底部导航：参考 Pulp 的思路，在 MainFragmentActivity 启动时直接替换
+     * 初始 tab 分发参数（BottomTabBarItemType 枚举），而不是靠找文字点按钮。
+     * 7.3.7.33 对应 L1()（返回目标 tab 枚举）与 m2(BottomTabBarItemType,boolean,boolean,String,boolean)。
+     */
+    private void hookStartupTab(ClassLoader loader) {
+        try {
+            String mode = Config.defaultTab;
+            String enumName;
+            if ("shelf".equals(mode)) enumName = "BookShelf";
+            else if ("store".equals(mode)) enumName = "BookStore";
+            else if ("mine".equals(mode)) enumName = "MyProfile";
+            else {
+                log("startup tab: auto (no override)");
+                return;
+            }
+            Class<?> actCls = Class.forName(MAIN_ACTIVITY, false, loader);
+            Class<?> tabCls = Class.forName(TAB_TYPE_CLASS, false, loader);
+            final Object desiredTab;
+            try {
+                desiredTab = Enum.valueOf(tabCls.asSubclass(Enum.class), enumName);
+            } catch (Throwable t) {
+                log("startup tab: enum " + enumName + " not found: " + t);
+                return;
+            }
+
+            Method onCreate = null;
+            try {
+                onCreate = actCls.getDeclaredMethod("onCreate", Bundle.class);
+            } catch (Throwable t) {
+                log("startup tab: onCreate not found");
+            }
+            if (onCreate != null) {
+                onCreate.setAccessible(true);
+                hook(onCreate).intercept(new XposedInterface.Hooker() {
+                    @Override
+                    public Object intercept(XposedInterface.Chain chain) throws Throwable {
+                        Object th = chain.getThisObject();
+                        if (th instanceof Activity) {
+                            final Activity act = (Activity) th;
+                            synchronized (STARTUP_PENDING) {
+                                STARTUP_PENDING.put(act, Boolean.TRUE);
+                            }
+                            MAIN_HANDLER.postDelayed(new Runnable() {
+                                @Override public void run() {
+                                    synchronized (STARTUP_PENDING) { STARTUP_PENDING.remove(act); }
+                                }
+                            }, 5000);
+                        }
+                        return chain.proceed();
+                    }
+                });
+            }
+
+            Method l1 = null;
+            Method dispatch = null;
+            for (Method m : actCls.getDeclaredMethods()) {
+                Class<?>[] pt = m.getParameterTypes();
+                if (pt.length == 0 && tabCls.isAssignableFrom(m.getReturnType())) {
+                    l1 = m;
+                } else if (m.getReturnType() == void.class && pt.length == 5 && pt[0] == tabCls
+                        && pt[1] == boolean.class && pt[2] == boolean.class
+                        && pt[3] == String.class && pt[4] == boolean.class) {
+                    dispatch = m;
+                }
+            }
+            if (l1 == null && dispatch == null) {
+                log("startup tab: target methods not found");
+                return;
+            }
+            final Field tabField = findFieldOfType(actCls, tabCls);
+
+            if (l1 != null) {
+                l1.setAccessible(true);
+                hook(l1).intercept(new XposedInterface.Hooker() {
+                    @Override
+                    public Object intercept(XposedInterface.Chain chain) throws Throwable {
+                        Object orig = chain.proceed();
+                        Object th = chain.getThisObject();
+                        if (th instanceof Activity && shouldForceStartup((Activity) th)) {
+                            boolean normal = isNormalLaunch((Activity) th);
+                            if (normal) {
+                                startupResolved = true;
+                                log("startup L1 override orig=" + orig + " -> " + desiredTab);
+                                return desiredTab;
+                            }
+                            log("startup L1 skip (explicit intent) orig=" + orig);
+                        }
+                        return orig;
+                    }
+                });
+                log("startup L1 hook installed: " + l1.getName());
+            }
+
+            if (dispatch != null) {
+                dispatch.setAccessible(true);
+                hook(dispatch).intercept(new XposedInterface.Hooker() {
+                    @Override
+                    public Object intercept(XposedInterface.Chain chain) throws Throwable {
+                        Object th = chain.getThisObject();
+                        if (th instanceof Activity && shouldForceStartup((Activity) th)) {
+                            Activity act = (Activity) th;
+                            boolean normal = isNormalLaunch(act);
+                            if (normal) {
+                                Object[] args = chain.getArgs().toArray();
+                                Object orig = args[0];
+                                args[0] = desiredTab;
+                                if (tabField != null) {
+                                    try { tabField.set(act, desiredTab); } catch (Throwable ignored) {}
+                                }
+                                startupResolved = true;
+                                clearPending(act);
+                                log("startup dispatch override orig=" + orig + " -> " + desiredTab + " src=" + args[3]);
+                                return chain.proceed(args);
+                            }
+                            log("startup dispatch skip (explicit intent) orig=" + args0(chain));
+                        }
+                        return chain.proceed();
+                    }
+                });
+                log("startup dispatch hook installed: " + dispatch.getName());
+            }
+        } catch (Throwable t) {
+            log("startup tab hook failed: " + t);
         }
-        if (target != null) {
-            target.performClick();
-            shelfJumped = true;
-            log("jumped to shelf");
+    }
+
+    private static String args0(XposedInterface.Chain chain) {
+        try {
+            return String.valueOf(chain.getArg(0));
+        } catch (Throwable ignored) {
+            return "?";
         }
+    }
+
+    private static Field findFieldOfType(Class<?> cls, Class<?> type) {
+        try {
+            for (Field f : cls.getDeclaredFields()) {
+                if (f.getType() == type && !Modifier.isStatic(f.getModifiers())) {
+                    f.setAccessible(true);
+                    return f;
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        return null;
+    }
+
+    private static boolean shouldForceStartup(Activity act) {
+        synchronized (STARTUP_PENDING) {
+            return STARTUP_PENDING.containsKey(act);
+        }
+    }
+
+    private static void clearPending(Activity act) {
+        synchronized (STARTUP_PENDING) {
+            STARTUP_PENDING.remove(act);
+        }
+    }
+
+    /** 仅普通启动（桌面图标/启动页）才替换默认 tab；带 tabName/key_default_tab 或站外 scheme 的跳转不干预。 */
+    private static boolean isNormalLaunch(Activity act) {
+        try {
+            Intent in = act.getIntent();
+            if (in == null) return true;
+            if (in.hasExtra("key_default_tab")) return false;
+            String tabName = in.getStringExtra("tabName");
+            if (tabName != null && tabName.length() > 0) return false;
+            String data = in.getDataString();
+            if (data != null && !data.startsWith("dragon1967://") && !data.startsWith("sslocal://")) {
+                return false;
+            }
+        } catch (Throwable ignored) {
+        }
+        return true;
+    }
+
+    private void jumpToShelf(final Activity activity) {
+        if (startupResolved) return;
+        if (!"shelf".equals(Config.defaultTab)) return;
+        if (jumpAttempts > 12) return;
+        jumpAttempts++;
+        try {
+            View root = activity.getWindow().getDecorView();
+            View shelf = findText(root, "书架");
+            View target = shelf;
+            while (target != null && !target.isClickable()) {
+                Object parent = target.getParent();
+                target = parent instanceof View ? (View) parent : null;
+            }
+            if (target != null && target.performClick()) {
+                startupResolved = true;
+                log("jumped to shelf (fallback click attempt=" + jumpAttempts + ")");
+                return;
+            }
+        } catch (Throwable ignored) {
+        }
+        MAIN_HANDLER.postDelayed(new Runnable() {
+            @Override public void run() {
+                try { jumpToShelf(activity); } catch (Throwable ignored) {}
+            }
+        }, 350);
     }
 
     private static View findText(View view, String text) {
@@ -645,6 +980,7 @@ public final class FanqieNoChapterActions extends XposedModule {
      * 只在该卡片内部隐藏，不波及下方阅读时长/筛选栏。
      */
     private void hideBannerCard(View view) {
+        if (!Config.banner) return;
         View cur = view;
         View card = null;
         for (int i = 0; i < 8 && cur != null; i++) {
@@ -676,6 +1012,7 @@ public final class FanqieNoChapterActions extends XposedModule {
      * 再从文字控件上溯到最近的、可点击且尺寸合理的 tab 容器（th7.d）整体 GONE。
      */
     private void hideTopTab(View view) {
+        if (!Config.topTabs) return;
         try {
             View cur = view;
             boolean inSlidingTab = false;
@@ -753,7 +1090,8 @@ public final class FanqieNoChapterActions extends XposedModule {
     private static boolean containsNewTarget(View view) {
         if (view instanceof TextView) {
             String t = textOf(view);
-            if (isReaderAdText(t) || isWelfareText(t)) return true;
+            if (Config.readerAdBar && isReaderAdText(t)) return true;
+            if (Config.welfare && isWelfareText(t)) return true;
         }
         if (view instanceof ViewGroup) {
             ViewGroup g = (ViewGroup) view;
@@ -767,11 +1105,11 @@ public final class FanqieNoChapterActions extends XposedModule {
     private void sweepNewTargets(View view) {
         if (view instanceof TextView) {
             String t = textOf(view);
-            if (isReaderAdText(t)) {
+            if (Config.readerAdBar && isReaderAdText(t)) {
                 hideReaderAdEntry(view, true);
                 return;
             }
-            if (isWelfareText(t)) {
+            if (Config.welfare && isWelfareText(t)) {
                 hideWelfareBall(view, true);
                 return;
             }
@@ -790,6 +1128,7 @@ public final class FanqieNoChapterActions extends XposedModule {
      * 若找不到通栏容器，则退回最近的胶囊按钮。高度超过屏高 25% 即止，避免误伤正文。
      */
     private void hideReaderAdEntry(final View view, boolean allowRetry) {
+        if (!Config.readerAdBar) return;
         try {
             int sw = view.getResources().getDisplayMetrics().widthPixels;
             int sh = view.getResources().getDisplayMetrics().heightPixels;
@@ -843,6 +1182,7 @@ public final class FanqieNoChapterActions extends XposedModule {
      * 同名的普通页面文字不贴右缘，不会被误伤。
      */
     private void hideWelfareBall(final View view, boolean allowRetry) {
+        if (!Config.welfare) return;
         try {
             // 隐藏页面（如已被拦截的「福利」tab 页）里也有同名「福利」文字，其祖先为 GONE/INVISIBLE，
             // 不是悬浮球，直接忽略，不做任何重试（否则每次 setText 都会触发一轮无效扫描）。
