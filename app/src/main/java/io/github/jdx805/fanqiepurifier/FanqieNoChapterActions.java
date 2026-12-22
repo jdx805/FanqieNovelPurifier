@@ -8,11 +8,18 @@ import android.view.View;
 import android.view.ViewGroup;
 import android.widget.TextView;
 
+import java.lang.ref.WeakReference;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
+import java.util.Set;
 import java.util.WeakHashMap;
+import java.util.concurrent.ConcurrentHashMap;
 
 import io.github.libxposed.api.XposedInterface;
 import io.github.libxposed.api.XposedModule;
@@ -55,27 +62,75 @@ public final class FanqieNoChapterActions extends XposedModule {
     private static final WeakHashMap<Activity, Boolean> STARTUP_PENDING = new WeakHashMap<>();
     private static volatile int jumpAttempts = 0;
 
+    /**
+     * 被动广告位拦截名单之外，用户主动点击的奖励视频/金币位保持放行。
+     * 名单移植自 Pulp / FanqieHook 的广告位分类（见 FanqieAdPositionRules.PRESERVED_POSITIONS）。
+     */
+    private static final Set<String> PRESERVED_AD_POSITIONS = Collections.unmodifiableSet(new HashSet<String>(Arrays.asList(
+            "reader_gold_coin_popup",
+            "video_tts_ad",
+            "video_voice_ad",
+            "video_reward_gift_ad",
+            "video_reader_end_urge_update",
+            "gold_coin_reward_box_other",
+            "gold_coin_reward_box_welfare",
+            "gold_coin_reward_dialog_ad_audio_page",
+            "gold_coin_reward_dialog_ad_general",
+            "gold_coin_reward_dialog_ad_open_treasure",
+            "video_gold_coin_reward_dialog_audio_page",
+            "video_gold_coin_reward_dialog_general",
+            "video_gold_coin_reward_dialog_open_treasure",
+            "listen_coin",
+            "video_coin_ad",
+            "video_chapter_front",
+            "video_chapter_middle",
+            "video_book_download",
+            "video_comic_book_download",
+            "video_reader_ad_free_dialog",
+            "video_reader_auto_page_turn",
+            "video_reader_offline_reading",
+            "video_reading_latest_chapter",
+            "video_short_story"
+    )));
+
+    /** 阅读直播广告弹窗：Dialog -> 对应 SifDialogFragment */
+    private static final Map<Object, WeakReference<Object>> LIVE_DIALOGS =
+            Collections.synchronizedMap(new WeakHashMap<Object, WeakReference<Object>>());
+    private static final Set<Class<?>> LIVE_DIALOG_CLASSES =
+            Collections.newSetFromMap(new ConcurrentHashMap<Class<?>, Boolean>());
+
+    /** 自动阅读 / 听书额度判定恒为已授权（PrivilegeManager 布尔方法名，7.3.7.33 未混淆） */
+    private static final Set<String> PRIVILEGE_ALWAYS_TRUE = Collections.unmodifiableSet(new HashSet<String>(Arrays.asList(
+            "hasAutoPagePrivilege",
+            "hasTtsConsumptionPrivilege",
+            "hasTtsPrivilege",
+            "hasTtsNaturePrivilege",
+            "hasTtsNewUserPrivilege",
+            "hasNoAdPrivilege",
+            "hasNoAdFollAllScene",
+            "hasNoAdForShortSeries",
+            "hasNoAdReadConsumptionPrivilege",
+            "isForeverNoAd"
+    )));
+
     @Override
     public void onPackageReady(XposedModuleInterface.PackageReadyParam param) {
         if (!HOST.equals(param.getPackageName())) return;
         log("module loaded api=" + getApiVersion());
-        Context app = currentApplication();
-        Config.loadFromProvider(app);
-        log("settings enabled=" + Config.enabled + " defaultTab=" + Config.defaultTab
-                + " ads=" + Config.ads + " commentBar=" + Config.commentBar
-                + " bottomTabs=" + Config.bottomTabs + " feeds=" + Config.feeds
-                + " banner=" + Config.banner + " topTabs=" + Config.topTabs
-                + " readerAdBar=" + Config.readerAdBar + " topPromo=" + Config.topPromo
-                + " welfare=" + Config.welfare + " adCloseHint=" + Config.adCloseHint);
-        if (!Config.enabled) {
-            log("module disabled by settings");
-            return;
-        }
+        log("settings: builtin defaults (module settings UI removed) defaultTab=" + Config.defaultTab);
         ClassLoader loader = param.getClassLoader();
         if (Config.ads) {
             hookAdGates(loader);
             hookReaderAdInsertion(loader);
+            hookSeriesAds(loader);
+            hookSplashAds(loader);
+            hookLiveAds(loader);
         }
+        hookUpdatePopup(loader);
+        hookPushGuide(loader);
+        hookWidgetPrompt(loader);
+        hookPrivileges(loader);
+        hookCommonSearchBar(loader);
         if (Config.bottomTabs) hookBottomTabFilter(loader);
         if (Config.commentBar) hookCommentPage(loader);
         hookTextViewSetText();
@@ -109,9 +164,16 @@ public final class FanqieNoChapterActions extends XposedModule {
         // 阅读器广告加载/请求总闸
         hookBool(loader, "com.dragon.read.reader.ad.ReaderAdManager", "canLoadAd", false);
         hookBool(loader, "com.dragon.read.reader.ad.ReaderAdManager", "needInterceptFetchAd", true);
-        // 广告位可用性统一检查（lf3.a 实现 NsAdConfigManagerApi；NsAdImpl 为对外门面）
-        hookBool(loader, "lf3.a", "checkAdAvailable", false);
-        hookBool(loader, "com.dragon.read.component.biz.impl.NsAdImpl", "checkAdAvailable", false);
+        // 广告位可用性统一检查：按广告位区分，被动广告位拦截，用户主动点击的奖励视频位放行
+        hookAdPositionFilter(loader);
+        // 顶部/阅读页贴片广告、音频插播广告、章末小礼物等门控（7.3.7.33 方法名均未混淆）
+        hookBool(loader, "com.dragon.read.component.biz.impl.NsAdImpl", "checkCanShowTopViewInMainPage", false);
+        hookBool(loader, "com.dragon.read.component.biz.impl.NsAdImpl", "checkCanShowTopViewInReader", false);
+        hookBool(loader, "com.dragon.read.component.biz.impl.NsAdImpl", "enableRequestAudioInfoFlowAd", false);
+        hookBool(loader, "com.dragon.read.component.biz.impl.NsAdImpl", "enableRequestAudioPatchAd", false);
+        hookBool(loader, "com.dragon.read.component.biz.impl.NsAdImpl", "disableAdGift", true);
+        hookBool(loader, "com.dragon.read.component.biz.impl.NsAdImpl", "disableBannerDismissAnimation", true);
+        hookBool(loader, "com.dragon.read.component.biz.impl.NsAdImpl", "enableSeriesFeedTopViewAd", false);
         // 全屏广告总开关
         hookBool(loader, "com.dragon.read.component.NsUtilsDependImpl", "canShowScreenAd", false);
     }
@@ -163,9 +225,9 @@ public final class FanqieNoChapterActions extends XposedModule {
         // 异步动态插页广告
         hookReturnConst(loader, "com.dragon.read.ad.dynamicrequest.facade.ReadFlowAdDynamicInsertFacade",
                 "d", 2, null);
-        // 阅读流迷你广告行
-        hookReturnConst(loader, "com.dragon.read.reader.ad.readflow.ReadFlowVerticalMiniAdHelper",
-                "a", 2, null);
+        // 阅读流迷你广告行（返回 ReadFlowOneStopMiniAdLine 引用，非 void）
+        hookReturnNullRef(loader, "com.dragon.read.reader.ad.readflow.ReadFlowVerticalMiniAdHelper",
+                "a", 2);
         // 阅读页品牌全屏广告插入
         hookReturnConst(loader, "com.dragon.read.component.biz.impl.NsAdImpl",
                 "tryAddBrandSplashOriginAdForReader", 3, null);
@@ -218,6 +280,336 @@ public final class FanqieNoChapterActions extends XposedModule {
             log("comment page hook installed: ih6.l#a");
         } catch (Throwable t) {
             log("comment page hook failed: " + t);
+        }
+    }
+
+    /**
+     * 广告位按位置过滤（移植自 Pulp / FanqieHook）：用户主动点击的奖励视频/金币位放行，
+     * 其它被动广告位（阅读插页、贴片、开屏等）在 checkAdAvailable 阶段直接拒绝。
+     */
+    private void hookAdPositionFilter(ClassLoader loader) {
+        String[] targets = {"com.dragon.read.component.biz.impl.NsAdImpl", "lf3.a"};
+        for (final String cn : targets) {
+            try {
+                Class<?> cls = Class.forName(cn, false, loader);
+                Method found = null;
+                for (Method m : cls.getDeclaredMethods()) {
+                    if (!"checkAdAvailable".equals(m.getName()) || m.getParameterCount() != 2) continue;
+                    if (m.getParameterTypes()[0] != String.class || m.getParameterTypes()[1] != String.class) continue;
+                    if (m.getReturnType() != boolean.class) continue;
+                    found = m;
+                    break;
+                }
+                if (found == null) {
+                    log("position filter method not found: " + cn);
+                    continue;
+                }
+                found.setAccessible(true);
+                hook(found).intercept(new XposedInterface.Hooker() {
+                    @Override
+                    public Object intercept(XposedInterface.Chain chain) throws Throwable {
+                        Object posArg = chain.getArg(0);
+                        String pos = posArg == null ? "" : String.valueOf(posArg);
+                        if (pos.length() > 0 && PRESERVED_AD_POSITIONS.contains(pos)) {
+                            return chain.proceed();
+                        }
+                        return Boolean.FALSE;
+                    }
+                });
+                log("position filter installed: " + cn);
+            } catch (Throwable t) {
+                log("position filter failed: " + cn + " " + t);
+            }
+        }
+    }
+
+    /** 短剧暂停广告 / 短剧横幅广告 */
+    private void hookSeriesAds(ClassLoader loader) {
+        hookBool(loader, "com.dragon.read.ad.onestop.seriespause.impl.SeriesPauseAdImpl", "enablePauseAd", false);
+        hookBool(loader, "com.dragon.read.ad.onestop.seriespause.impl.SeriesPauseAdImpl", "canShowPauseAd", false);
+        hookBool(loader, "com.dragon.read.ad.onestop.seriesbanner.config.SeriesBannerAdConfig", "enableBanner", false);
+        hookBool(loader, "com.dragon.read.ad.onestop.seriesbanner.config.SeriesBannerAdConfig", "enableSdkSettings", false);
+    }
+
+    /** 开屏广告：开屏广告页视图、品牌顶部贴片、开屏广告获取链路 */
+    private void hookSplashAds(ClassLoader loader) {
+        hookReturnConst(loader, "com.dragon.read.ad.openingscreenad.OpeningScreenADActivity",
+                "showBrandAdView", 1, null);
+        hookReturnConst(loader, "com.dragon.read.ad.openingscreenad.OpeningScreenADActivity",
+                "showImcSplashView", 1, null);
+        hookReturnConst(loader, "com.dragon.read.ad.openingscreenad.OpeningScreenADActivity",
+                "showNaturalAdView", 1, null);
+        hookBool(loader, "com.dragon.read.ad.splash.BrandTopViewDisplayStrategy", "c", false);
+        hookSplashHelper(loader);
+    }
+
+    /**
+     * SplashHelper.a(Boolean) 返回广告获取的 Single；直接返回 Single.error(CancellationException)，
+     * 让宿主按「无广告」分支继续启动，同时保留归因逻辑（与 Pulp / FanqieHook 一致）。
+     */
+    private void hookSplashHelper(ClassLoader loader) {
+        try {
+            final Class<?> cls = Class.forName("com.dragon.read.pages.splash.SplashHelper", false, loader);
+            final Object err;
+            try {
+                Class<?> single = Class.forName("io.reactivex.Single", false, loader);
+                err = single.getMethod("error", Throwable.class)
+                        .invoke(null, new java.util.concurrent.CancellationException("no splash ad"));
+            } catch (Throwable t) {
+                log("splash helper: Single unavailable " + t);
+                return;
+            }
+            int count = 0;
+            for (Method m : cls.getDeclaredMethods()) {
+                if (!"a".equals(m.getName()) || m.getParameterCount() != 1) continue;
+                if (m.getParameterTypes()[0] != Boolean.class) continue;
+                try {
+                    m.setAccessible(true);
+                    hook(m).intercept(new XposedInterface.Hooker() {
+                        @Override
+                        public Object intercept(XposedInterface.Chain chain) {
+                            return err;
+                        }
+                    });
+                    count++;
+                } catch (Throwable t) {
+                    log("splash helper hook failed: " + t);
+                }
+            }
+            log("splash helper gate installed: " + count);
+        } catch (Throwable t) {
+            log("splash helper class missing: " + t);
+        }
+    }
+
+    /** 阅读页直播广告：进入直播间入口 + SifDialogFragment 预览弹窗 */
+    private void hookLiveAds(ClassLoader loader) {
+        hookReturnConst(loader, "com.dragon.read.component.biz.impl.NsAdImpl", "enterAdLiveRoom", 4, null);
+        hookReturnConst(loader, "com.dragon.read.ad.tomato.common.impl.LiveAdImpl", "enterLiveRoom", 2, null);
+        hookReturnConst(loader, "com.dragon.read.ad.exciting.video.BdpLiveAdServiceImpl", "realOpenLive", 4, null);
+        hookReturnConst(loader, "com.dragon.read.ad.exciting.video.BdpLiveAdServiceImpl", "openLive", 3, null);
+        hookReturnConst(loader, "com.dragon.read.ad.exciting.video.BdpLiveAdServiceImpl", "openLiveBdp", 3, null);
+        hookSifDialog(loader);
+    }
+
+    private void hookSifDialog(ClassLoader loader) {
+        try {
+            Class<?> cls = Class.forName("com.bytedance.ad.live.component.sif.sif.SifDialogFragment", false, loader);
+            Method m = cls.getDeclaredMethod("onCreateDialog", Bundle.class);
+            m.setAccessible(true);
+            hook(m).intercept(new XposedInterface.Hooker() {
+                @Override
+                public Object intercept(XposedInterface.Chain chain) throws Throwable {
+                    Object result = chain.proceed();
+                    if (result instanceof android.app.Dialog) {
+                        android.app.Dialog d = (android.app.Dialog) result;
+                        LIVE_DIALOGS.put(d, new WeakReference<Object>(chain.getThisObject()));
+                        hookLiveDialogShow(d.getClass());
+                    }
+                    return result;
+                }
+            });
+            log("live dialog hook installed: SifDialogFragment");
+        } catch (Throwable t) {
+            log("live dialog hook skipped: " + t);
+        }
+    }
+
+    /** 给弹窗实际类挂一次 show() 拦截：只拦已知的直播广告弹窗，其它弹窗照常显示 */
+    private void hookLiveDialogShow(Class<?> dialogCls) {
+        if (LIVE_DIALOG_CLASSES.contains(dialogCls)) return;
+        try {
+            Method show;
+            try {
+                show = dialogCls.getDeclaredMethod("show");
+            } catch (NoSuchMethodException e) {
+                show = dialogCls.getMethod("show");
+            }
+            show.setAccessible(true);
+            hook(show).intercept(new XposedInterface.Hooker() {
+                @Override
+                public Object intercept(XposedInterface.Chain chain) throws Throwable {
+                    Object self = chain.getThisObject();
+                    if (self != null) {
+                        WeakReference<Object> ref = LIVE_DIALOGS.remove(self);
+                        if (ref != null) {
+                            final Object frag = ref.get();
+                            if (frag != null) {
+                                MAIN_HANDLER.post(new Runnable() {
+                                    @Override
+                                    public void run() {
+                                        try {
+                                            frag.getClass().getMethod("dismissAllowingStateLoss").invoke(frag);
+                                        } catch (Throwable ignored) {
+                                        }
+                                    }
+                                });
+                            }
+                            log("blocked [live ad dialog] " + dialogCls.getName());
+                            return null;
+                        }
+                    }
+                    return chain.proceed();
+                }
+            });
+            LIVE_DIALOG_CLASSES.add(dialogCls);
+            log("live dialog show gate installed: " + dialogCls.getName());
+        } catch (Throwable t) {
+            log("live dialog show hook failed: " + dialogCls.getName() + " " + t);
+        }
+    }
+
+    /** 自动更新弹窗：资格判定恒 false + 弹窗构造返回 null */
+    private void hookUpdatePopup(ClassLoader loader) {
+        hookBool(loader, "com.dragon.read.component.biz.impl.update.UpdateManager", "f", false);
+        hookReturnNullRef(loader, "com.dragon.read.component.biz.impl.update.UpdateManager", "h", 0);
+    }
+
+    /** 消息通知引导：伪装系统通知权限已授予，仅影响番茄应用内判断 */
+    private void hookPushGuide(ClassLoader loader) {
+        try {
+            Class<?> cls = Class.forName("com.dragon.read.push.novelpush.y", false, loader);
+            int count = 0;
+            for (Method m : cls.getDeclaredMethods()) {
+                if (!"isPermissionGranted".equals(m.getName()) || m.getParameterCount() != 1) continue;
+                if (m.getReturnType() != Object.class) continue;
+                try {
+                    m.setAccessible(true);
+                    hook(m).intercept(new XposedInterface.Hooker() {
+                        @Override
+                        public Object intercept(XposedInterface.Chain chain) {
+                            return Boolean.TRUE;
+                        }
+                    });
+                    count++;
+                } catch (Throwable t) {
+                    log("push guide hook failed: " + t);
+                }
+            }
+            log("push guide gate installed: " + count);
+        } catch (Throwable t) {
+            log("push guide hook skipped: " + t);
+        }
+    }
+
+    /** 桌面卡片引导：屏蔽番茄自家添加到桌面的路由动作与系统请求 */
+    private void hookWidgetPrompt(ClassLoader loader) {
+        hookReturnConst(loader, "com.dragon.read.router.action.UgAppWidgetAction", "c", 2, null);
+        try {
+            Class<?> mgr = Class.forName("android.appwidget.AppWidgetManager", false, loader);
+            Method pin = mgr.getDeclaredMethod("requestPinAppWidget",
+                    android.content.ComponentName.class, Bundle.class, android.app.PendingIntent.class);
+            pin.setAccessible(true);
+            hook(pin).intercept(new XposedInterface.Hooker() {
+                @Override
+                public Object intercept(XposedInterface.Chain chain) {
+                    return Boolean.TRUE;
+                }
+            });
+            log("widget pin request gate installed");
+        } catch (Throwable t) {
+            log("widget pin request hook skipped: " + t);
+        }
+    }
+
+    /**
+     * 自动阅读 / 听书不中断：PrivilegeManager 的额度判定方法（0 参布尔）恒为已授权，
+     * 只影响「这一次要不要弹看广告继续」，不改账号 VIP、推荐与风控相关方法。
+     */
+    private void hookPrivileges(ClassLoader loader) {
+        try {
+            Class<?> cls = Class.forName("com.dragon.read.component.biz.impl.privilege.PrivilegeManager", false, loader);
+            int count = 0;
+            for (Method m : cls.getDeclaredMethods()) {
+                String name = m.getName();
+                Class<?> rt = m.getReturnType();
+                boolean hit = false;
+                if (rt == boolean.class && m.getParameterCount() == 0 && PRIVILEGE_ALWAYS_TRUE.contains(name)) {
+                    hit = true;
+                } else if (rt == boolean.class && m.getParameterCount() == 1
+                        && m.getParameterTypes()[0] == String.class
+                        && ("isNoAd".equals(name) || "isBookAdFree".equals(name))) {
+                    hit = true;
+                }
+                if (!hit) continue;
+                try {
+                    m.setAccessible(true);
+                    hook(m).intercept(new XposedInterface.Hooker() {
+                        @Override
+                        public Object intercept(XposedInterface.Chain chain) {
+                            return Boolean.TRUE;
+                        }
+                    });
+                    count++;
+                } catch (Throwable t) {
+                    log("privilege hook failed: " + name + " " + t);
+                }
+            }
+            log("privilege free gates installed: " + count);
+        } catch (Throwable t) {
+            log("privilege hook skipped: " + t);
+        }
+    }
+
+    /** 隐藏书城搜索栏（CommonSearchBar） */
+    private void hookCommonSearchBar(ClassLoader loader) {
+        try {
+            Class<?> cls = Class.forName("com.dragon.read.widget.search.CommonSearchBar", false, loader);
+            int count = 0;
+            for (Method m : cls.getDeclaredMethods()) {
+                if (!"initView".equals(m.getName()) || m.getParameterCount() != 0) continue;
+                try {
+                    m.setAccessible(true);
+                    hook(m).intercept(new XposedInterface.Hooker() {
+                        @Override
+                        public Object intercept(XposedInterface.Chain chain) throws Throwable {
+                            Object result = chain.proceed();
+                            Object self = chain.getThisObject();
+                            if (self instanceof View) removeLater((View) self, "search bar");
+                            return result;
+                        }
+                    });
+                    count++;
+                } catch (Throwable t) {
+                    log("search bar initView hook failed: " + t);
+                }
+            }
+            log("search bar hook installed: " + count);
+        } catch (Throwable t) {
+            log("search bar hook skipped: " + t);
+        }
+    }
+
+    private static boolean isSearchBarView(View v) {
+        return v != null && v.getClass().getName().endsWith(".search.CommonSearchBar");
+    }
+
+    /** 把方法返回值替换为 null（仅限非 void、非基本类型返回值的方法） */
+    private void hookReturnNullRef(ClassLoader loader, String className, String methodName, int paramCount) {
+        try {
+            Class<?> cls = Class.forName(className, false, loader);
+            int count = 0;
+            for (Method m : cls.getDeclaredMethods()) {
+                if (!m.getName().equals(methodName) || m.getParameterCount() != paramCount) continue;
+                Class<?> rt = m.getReturnType();
+                if (rt == void.class || rt.isPrimitive()) continue;
+                try {
+                    m.setAccessible(true);
+                    hook(m).intercept(new XposedInterface.Hooker() {
+                        @Override
+                        public Object intercept(XposedInterface.Chain chain) {
+                            return null;
+                        }
+                    });
+                    count++;
+                } catch (Throwable t) {
+                    log("null gate hook failed: " + className + "#" + methodName + " " + t);
+                }
+            }
+            log(count > 0 ? "null gate " + className + "#" + methodName
+                    : "null gate not found: " + className + "#" + methodName);
+        } catch (Throwable t) {
+            log("null gate class not found: " + className + " (" + t + ")");
         }
     }
 
@@ -380,6 +772,8 @@ public final class FanqieNoChapterActions extends XposedModule {
                         hideBannerCard(view);
                     } else if (Config.commentBar && view instanceof TextView && matchesChapterAction(textOf(view))) {
                         removeLater(view, textOf(view));
+                    } else if (isSearchBarView(view)) {
+                        removeLater(view, "search bar");
                     } else if (containsNewTarget(view)) {
                         view.post(new Runnable() {
                             @Override public void run() { sweepNewTargets(view); }
@@ -548,6 +942,8 @@ public final class FanqieNoChapterActions extends XposedModule {
                             hideView(v, "reader ad entry");
                         } else if (Config.ads && isReaderAdContainer(v.getClass().getName())) {
                             hideView(v, "reader ad overlay");
+                        } else if (isSearchBarView(v)) {
+                            hideView(v, "search bar");
                         } else if (v instanceof TextView) {
                             String t = textOf(v);
                             if (Config.readerAdBar && isReaderAdText(t)) hideReaderAdEntry(v, true);
@@ -631,6 +1027,9 @@ public final class FanqieNoChapterActions extends XposedModule {
             return;
         } else if (Config.feeds && isFeedTarget(cls)) {
             hideView(view, cls);
+            return;
+        } else if (isSearchBarView(view)) {
+            hideView(view, "search bar");
             return;
         } else if (view instanceof TextView && Config.topTabs && isTopTabText(textOf(view))) {
             hideTopTab(view);
