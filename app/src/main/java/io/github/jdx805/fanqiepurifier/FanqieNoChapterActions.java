@@ -1,7 +1,6 @@
 package io.github.jdx805.fanqiepurifier;
 
 import android.app.Activity;
-import android.content.Context;
 import android.content.Intent;
 import android.os.Bundle;
 import android.view.View;
@@ -54,11 +53,9 @@ public final class FanqieNoChapterActions extends XposedModule {
             new android.os.Handler(android.os.Looper.getMainLooper());
     private static final long REMOVE_DELAY_MS = 32;
 
-    private volatile boolean shelfJumped = false;
     private static volatile String currentActivity = "";
 
     private static final String TAB_TYPE_CLASS = "com.dragon.read.rpc.model.BottomTabBarItemType";
-    private static volatile boolean startupResolved = false;
     private static final WeakHashMap<Activity, Boolean> STARTUP_PENDING = new WeakHashMap<>();
     private static volatile int jumpAttempts = 0;
 
@@ -118,8 +115,7 @@ public final class FanqieNoChapterActions extends XposedModule {
     @Override
     public void onPackageReady(XposedModuleInterface.PackageReadyParam param) {
         if (!HOST.equals(param.getPackageName())) return;
-        log("module loaded api=" + getApiVersion());
-        log("settings: builtin defaults (module settings UI removed) defaultTab=" + Config.defaultTab);
+        logEvent("module active api=" + getApiVersion() + " defaultTab=" + Config.defaultTab);
         ClassLoader loader = param.getClassLoader();
         if (Config.ads) {
             hookAdGates(loader);
@@ -141,17 +137,6 @@ public final class FanqieNoChapterActions extends XposedModule {
         hookActivityResume();
         hookMainResume(loader);
         hookStartupTab(loader);
-        log("hooks installed");
-    }
-
-    private static Context currentApplication() {
-        try {
-            Class<?> at = Class.forName("android.app.ActivityThread");
-            Object app = at.getMethod("currentApplication").invoke(null);
-            if (app instanceof Context) return (Context) app;
-        } catch (Throwable ignored) {
-        }
-        return null;
     }
 
     /**
@@ -199,7 +184,7 @@ public final class FanqieNoChapterActions extends XposedModule {
                     });
                     count++;
                 } catch (Throwable t) {
-                    log("gate hook failed: " + className + "#" + methodName + " " + t);
+                    logError("gate hook failed: " + className + "#" + methodName + " " + t);
                 }
             }
             if (count > 0) {
@@ -281,7 +266,7 @@ public final class FanqieNoChapterActions extends XposedModule {
             });
             log("comment page hook installed: ih6.l#a");
         } catch (Throwable t) {
-            log("comment page hook failed: " + t);
+            logError("comment page hook failed: " + t);
         }
     }
 
@@ -621,7 +606,6 @@ public final class FanqieNoChapterActions extends XposedModule {
                                  int paramCount, final Object result) {
         try {
             Class<?> cls = Class.forName(className, false, loader);
-            final int[] hits = new int[1];
             int count = 0;
             for (Method m : cls.getDeclaredMethods()) {
                 if (!m.getName().equals(methodName) || m.getParameterTypes().length != paramCount) continue;
@@ -634,9 +618,6 @@ public final class FanqieNoChapterActions extends XposedModule {
                     hook(m).intercept(new XposedInterface.Hooker() {
                         @Override
                         public Object intercept(XposedInterface.Chain chain) {
-                            if (hits[0] < 20) {
-                                log("insert blocked " + className + "#" + methodName + " hit=" + (++hits[0]));
-                            }
                             return result;
                         }
                     });
@@ -1060,80 +1041,6 @@ public final class FanqieNoChapterActions extends XposedModule {
         }
     }
 
-    private static final String[] HIDE_BOTTOM_TABS = {"短剧", "赚钱"};
-
-    private static String collectTexts(View view) {
-        StringBuilder sb = new StringBuilder();
-        collectTexts(view, sb, 0);
-        return sb.toString();
-    }
-
-    private static void collectTexts(View view, StringBuilder sb, int depth) {
-        if (depth > 6 || sb.length() > 200) return;
-        if (view instanceof TextView) {
-            String t = textOf(view);
-            if (t != null && t.length() > 0) sb.append(t).append('|');
-        }
-        if (view instanceof ViewGroup) {
-            ViewGroup g = (ViewGroup) view;
-            for (int i = 0; i < g.getChildCount(); i++) {
-                collectTexts(g.getChildAt(i), sb, depth + 1);
-            }
-        }
-    }
-
-    private static boolean isBottomTabLabel(String text) {
-        if (text == null) return false;
-        String t = text.trim();
-        for (String label : HIDE_BOTTOM_TABS) {
-            if (label.equals(t)) return true;
-        }
-        return false;
-    }
-
-    /**
-     * 个别底部 tab（「赚钱」）的文字在 P1 加入时尚未设置，P1 拦不到；
-     * 在文字设置时把它从 BottomTabBarLayout 的 tabButtonList 和子视图里一起摘掉，
-     * 保证应用自己的列表长度与子视图数一致，剩余 tab 才能正常排版。
-     */
-    private void dropBottomTab(View textView, String label) {
-        try {
-            View cur = textView;
-            View tabRoot = null;
-            View bar = null;
-            for (int i = 0; i < 8; i++) {
-                Object parent = cur.getParent();
-                if (!(parent instanceof View)) break;
-                View pv = (View) parent;
-                if ("com.dragon.read.widget.BottomTabBarLayout".equals(pv.getClass().getName())) {
-                    bar = pv;
-                    tabRoot = cur;
-                    break;
-                }
-                cur = pv;
-            }
-            if (bar == null || tabRoot == null) return;
-            try {
-                Method gl = bar.getClass().getMethod("getTabButtonList");
-                Object listObj = gl.invoke(bar);
-                if (listObj instanceof java.util.List) {
-                    java.util.List list = (java.util.List) listObj;
-                    for (int i = list.size() - 1; i >= 0; i--) {
-                        Object g = list.get(i);
-                        Object gv = g.getClass().getMethod("getView").invoke(g);
-                        if (gv == tabRoot) list.remove(i);
-                    }
-                }
-            } catch (Throwable t) {
-                log("dropBottomTab list failed: " + t);
-            }
-            hideView(tabRoot, "bottom tab [" + label + "]");
-            bar.requestLayout();
-        } catch (Throwable t) {
-            log("dropBottomTab failed: " + t);
-        }
-    }
-
     /**
      * 默认打开的底部导航：参考 fanqie-customizer（Pulp，GPL-3.0）的思路，
      * 在 MainFragmentActivity 启动时直接替换初始 tab 分发参数（BottomTabBarItemType 枚举），
@@ -1154,39 +1061,51 @@ public final class FanqieNoChapterActions extends XposedModule {
             Class<?> actCls = Class.forName(MAIN_ACTIVITY, false, loader);
             Class<?> tabCls = Class.forName(TAB_TYPE_CLASS, false, loader);
             final Object desiredTab;
+            final Object bookStoreTab;
             try {
                 desiredTab = Enum.valueOf(tabCls.asSubclass(Enum.class), enumName);
+                bookStoreTab = Enum.valueOf(tabCls.asSubclass(Enum.class), "BookStore");
             } catch (Throwable t) {
                 log("startup tab: enum " + enumName + " not found: " + t);
                 return;
             }
 
-            Method onCreate = null;
+            int shelfValueTmp = -1;
             try {
-                onCreate = actCls.getDeclaredMethod("onCreate", Bundle.class);
-            } catch (Throwable t) {
-                log("startup tab: onCreate not found");
+                shelfValueTmp = ((Number) desiredTab.getClass().getMethod("getValue").invoke(desiredTab)).intValue();
+            } catch (Throwable ignored) {
             }
-            if (onCreate != null) {
-                onCreate.setAccessible(true);
-                hook(onCreate).intercept(new XposedInterface.Hooker() {
-                    @Override
-                    public Object intercept(XposedInterface.Chain chain) throws Throwable {
-                        Object th = chain.getThisObject();
-                        if (th instanceof Activity) {
-                            final Activity act = (Activity) th;
-                            synchronized (STARTUP_PENDING) {
-                                STARTUP_PENDING.put(act, Boolean.TRUE);
+            final int shelfValue = shelfValueTmp;
+
+            // 冷启动走 onCreate；热启动（进程存活、两次返回后从桌面重进）可能走 onCreate 或 onNewIntent。
+            // 源头改写 Intent 的 key_default_tab / tabName，让 onCreate、L1()、m2() 读到同一目标 tab。
+            XposedInterface.Hooker markStartup = new XposedInterface.Hooker() {
+                @Override
+                public Object intercept(XposedInterface.Chain chain) throws Throwable {
+                    Object th = chain.getThisObject();
+                    if (th instanceof Activity) {
+                        Activity act = (Activity) th;
+                        markStartupPending(act);
+                        if (shelfValue >= 0 && isNormalLaunch(act)) {
+                            forceShelfIntent(act.getIntent(), shelfValue);
+                            Object arg = chain.getArgs().isEmpty() ? null : chain.getArgs().get(0);
+                            if (arg instanceof Intent && arg != act.getIntent()) {
+                                forceShelfIntent((Intent) arg, shelfValue);
                             }
-                            MAIN_HANDLER.postDelayed(new Runnable() {
-                                @Override public void run() {
-                                    synchronized (STARTUP_PENDING) { STARTUP_PENDING.remove(act); }
-                                }
-                            }, 5000);
                         }
-                        return chain.proceed();
                     }
-                });
+                    return chain.proceed();
+                }
+            };
+            for (String name : new String[]{"onCreate", "onNewIntent"}) {
+                for (Method m : actCls.getDeclaredMethods()) {
+                    if (!m.getName().equals(name)) continue;
+                    try {
+                        m.setAccessible(true);
+                        hook(m).intercept(markStartup);
+                    } catch (Throwable ignored) {
+                    }
+                }
             }
 
             Method l1 = null;
@@ -1214,14 +1133,11 @@ public final class FanqieNoChapterActions extends XposedModule {
                     public Object intercept(XposedInterface.Chain chain) throws Throwable {
                         Object orig = chain.proceed();
                         Object th = chain.getThisObject();
-                        if (th instanceof Activity && shouldForceStartup((Activity) th)) {
-                            boolean normal = isNormalLaunch((Activity) th);
-                            if (normal) {
-                                startupResolved = true;
-                                log("startup L1 override orig=" + orig + " -> " + desiredTab);
-                                return desiredTab;
-                            }
-                            log("startup L1 skip (explicit intent) orig=" + orig);
+                        if (th instanceof Activity && shouldForceStartup((Activity) th)
+                                && bookStoreTab.equals(orig) && isNormalLaunch((Activity) th)) {
+                            setStartupTabField((Activity) th, tabField, desiredTab);
+                            logEvent("startup tab override " + orig + " -> " + desiredTab);
+                            return desiredTab;
                         }
                         return orig;
                     }
@@ -1235,22 +1151,21 @@ public final class FanqieNoChapterActions extends XposedModule {
                     @Override
                     public Object intercept(XposedInterface.Chain chain) throws Throwable {
                         Object th = chain.getThisObject();
-                        if (th instanceof Activity && shouldForceStartup((Activity) th)) {
-                            Activity act = (Activity) th;
-                            boolean normal = isNormalLaunch(act);
-                            if (normal) {
-                                Object[] args = chain.getArgs().toArray();
+                        if (th instanceof Activity && shouldForceStartup((Activity) th)
+                                && isNormalLaunch((Activity) th)) {
+                            Object[] args = chain.getArgs().toArray();
+                            if (bookStoreTab.equals(args[0])) {
                                 Object orig = args[0];
                                 args[0] = desiredTab;
-                                if (tabField != null) {
-                                    try { tabField.set(act, desiredTab); } catch (Throwable ignored) {}
-                                }
-                                startupResolved = true;
-                                clearPending(act);
-                                log("startup dispatch override orig=" + orig + " -> " + desiredTab + " src=" + args[3]);
+                                setStartupTabField((Activity) th, tabField, desiredTab);
+                                clearPending((Activity) th);
+                                logEvent("startup dispatch override " + orig + " -> " + desiredTab);
                                 return chain.proceed(args);
                             }
-                            log("startup dispatch skip (explicit intent) orig=" + args0(chain));
+                            if (desiredTab.equals(args[0])) {
+                                setStartupTabField((Activity) th, tabField, desiredTab);
+                                clearPending((Activity) th);
+                            }
                         }
                         return chain.proceed();
                     }
@@ -1258,15 +1173,38 @@ public final class FanqieNoChapterActions extends XposedModule {
                 log("startup dispatch hook installed: " + dispatch.getName());
             }
         } catch (Throwable t) {
-            log("startup tab hook failed: " + t);
+            logError("startup tab hook failed: " + t);
         }
     }
 
-    private static String args0(XposedInterface.Chain chain) {
+    private static void markStartupPending(final Activity act) {
+        synchronized (STARTUP_PENDING) {
+            STARTUP_PENDING.put(act, Boolean.TRUE);
+            jumpAttempts = 0;
+        }
+        MAIN_HANDLER.postDelayed(new Runnable() {
+            @Override public void run() {
+                synchronized (STARTUP_PENDING) { STARTUP_PENDING.remove(act); }
+            }
+        }, 2000);
+    }
+
+    private static void setStartupTabField(Activity act, Field tabField, Object tab) {
+        if (tabField != null) {
+            try { tabField.set(act, tab); } catch (Throwable ignored) {}
+        }
+    }
+
+    /** 源头改写启动 Intent：key_default_tab 是 int，tabName 优先于它，故一并清理非书架值。 */
+    private static void forceShelfIntent(Intent in, int shelfValue) {
+        if (in == null) return;
         try {
-            return String.valueOf(chain.getArg(0));
+            String tabName = in.getStringExtra("tabName");
+            if (tabName != null && !"bookshelf".equalsIgnoreCase(tabName)) {
+                in.removeExtra("tabName");
+            }
+            in.putExtra("key_default_tab", shelfValue);
         } catch (Throwable ignored) {
-            return "?";
         }
     }
 
@@ -1295,27 +1233,22 @@ public final class FanqieNoChapterActions extends XposedModule {
         }
     }
 
-    /** 仅普通启动（桌面图标/启动页）才替换默认 tab；带 tabName/key_default_tab 或站外 scheme 的跳转不干预。 */
+    /** 仅排除站外 scheme / 深链；tab 是否已解析为 BookStore 由 L1()/m2() 结果直接判断。 */
     private static boolean isNormalLaunch(Activity act) {
         try {
             Intent in = act.getIntent();
             if (in == null) return true;
-            if (in.hasExtra("key_default_tab")) return false;
-            String tabName = in.getStringExtra("tabName");
-            if (tabName != null && tabName.length() > 0) return false;
             String data = in.getDataString();
-            if (data != null && !data.startsWith("dragon1967://") && !data.startsWith("sslocal://")) {
-                return false;
-            }
+            return data == null || data.startsWith("dragon1967://") || data.startsWith("sslocal://");
         } catch (Throwable ignored) {
+            return true;
         }
-        return true;
     }
 
     private void jumpToShelf(final Activity activity) {
-        if (startupResolved) return;
+        if (!shouldForceStartup(activity)) return;
         if (!"shelf".equals(Config.defaultTab)) return;
-        if (jumpAttempts > 12) return;
+        if (jumpAttempts > 6) return;
         jumpAttempts++;
         try {
             View root = activity.getWindow().getDecorView();
@@ -1326,8 +1259,8 @@ public final class FanqieNoChapterActions extends XposedModule {
                 target = parent instanceof View ? (View) parent : null;
             }
             if (target != null && target.performClick()) {
-                startupResolved = true;
-                log("jumped to shelf (fallback click attempt=" + jumpAttempts + ")");
+                clearPending(activity);
+                logEvent("startup fallback click attempt=" + jumpAttempts);
                 return;
             }
         } catch (Throwable ignored) {
@@ -1693,9 +1626,33 @@ public final class FanqieNoChapterActions extends XposedModule {
         }
     }
 
+    /** 调试日志总开关：默认关闭，排查问题时改为 true 重编译即可恢复全部细节日志。 */
+    private static final boolean DEBUG = false;
+    private static int errorCount = 0;
+
+    /** 常规诊断日志（安装期逐条门控、视图移除等），默认不输出。 */
     private void log(String msg) {
+        if (!DEBUG) return;
         try {
             log(android.util.Log.INFO, TAG, msg);
+        } catch (Throwable ignored) {
+        }
+    }
+
+    /** 关键运行事件：仅在模块加载与冷启动 tab 替换等极少数节点输出一行。 */
+    private void logEvent(String msg) {
+        try {
+            log(android.util.Log.INFO, TAG, msg);
+        } catch (Throwable ignored) {
+        }
+    }
+
+    /** 严重异常：限流最多 3 条，避免异常刷屏。 */
+    private void logError(String msg) {
+        if (errorCount >= 3) return;
+        errorCount++;
+        try {
+            log(android.util.Log.WARN, TAG, msg);
         } catch (Throwable ignored) {
         }
     }

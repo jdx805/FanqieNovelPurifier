@@ -1,7 +1,7 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android" package="io.github.jdx805.fanqiepurifier">
     <application android:theme="@android:style/Theme.Material.Light.NoActionBar" android:label="@string/app_name" android:description="@string/app_desc" android:hasCode="true">
         <meta-data android:name="xposedmodule" android:value="true" />
-        <meta-data android:name="xposeddescription" android:value="移除番茄免费小说的推荐、广告、福利与互动入口" />
+        <meta-data android:name="xposeddescription" android:value="番茄小说去广告" />
         <meta-data android:name="xposedminversion" android:value="93" />
     </application>
 </manifest>
